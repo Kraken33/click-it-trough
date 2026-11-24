@@ -6,14 +6,19 @@
 
 set -euo pipefail
 
-PORT="${1:-8100}"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [ -f "$DIR/.venv/bin/python3" ]; then
-    exec "$DIR/.venv/bin/python3" "$DIR/scripts/start_tunnel.py" "$PORT"
+    PY_BIN="$DIR/.venv/bin/python3"
 elif command -v python3 &>/dev/null; then
-    exec python3 "$DIR/scripts/start_tunnel.py" "$PORT"
+    PY_BIN="python3"
 else
     echo "❌ Error: Python 3 not found in .venv."
     exit 1
+fi
+
+if [ "$#" -eq 0 ]; then
+    exec "$PY_BIN" "$DIR/scripts/start_tunnel.py" 8100
+else
+    exec "$PY_BIN" "$DIR/scripts/start_tunnel.py" "$@"
 fi

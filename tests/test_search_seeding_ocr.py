@@ -2,9 +2,12 @@ import unittest
 from unittest.mock import MagicMock, patch, call
 from PIL import Image
 
-from src.engine.niche_trainer import NicheTrainer
+from src.bridge.device_manager import DeviceManager
+from src.bridge.wda_client import WDAClient
+from src.engine.niche_trainer import NicheTrainer, _matches_query_in_text
 from src.engine.session_runner import SessionRunner, SessionState
 from src.vision.detector import ScreenDetector
+from src.vision.ocr import VisionOCR
 
 
 class TestSearchSeedingOCR(unittest.TestCase):
@@ -231,6 +234,151 @@ class TestSearchSeedingOCR(unittest.TestCase):
         self.assertEqual(kwargs["device_manager"], runner.device_manager)
         self.assertEqual(kwargs["detector"], runner.detector)
         self.assertEqual(kwargs["recover_to_feed_fn"], runner.recover_to_feed)
+
+    def test_cyrillic_query_matching_and_autocorrect_tolerance(self):
+        self.assertTrue(_matches_query_in_text("как содать ии видео", "как содать ии видео"))
+        self.assertTrue(_matches_query_in_text("как содать", "как создать"))
+        self.assertFalse(_matches_query_in_text("как содать ии видео", "Search Trending For You"))
+
+    def test_cyrillic_evaluate_relevance(self):
+        trainer = NicheTrainer(
+            target_keywords=["ии видео", "нейросеть"],
+            seed_terms=["как содать ии видео"],
+        )
+        score, matched = trainer.evaluate_relevance("Учимся делать #ИИВидео в нейросети!")
+        self.assertGreater(score, 0.0)
+        self.assertIn("ии видео", matched)
+
+    def test_vision_ocr_reads_cyrillic_by_default(self):
+        from PIL import ImageDraw, ImageFont
+        ocr = VisionOCR()
+        if not ocr._has_vision:
+            self.skipTest("Apple Vision not available")
+        img = Image.new("RGB", (400, 100), "white")
+        draw = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial.ttf", 28)
+        except Exception:
+            font = ImageFont.load_default()
+        draw.text((20, 30), "как содать ии видео", fill="black", font=font)
+        extracted = ocr.extract_text(img).lower()
+        self.assertTrue(_matches_query_in_text("как содать ии видео", extracted), f"Got OCR: {extracted!r}")
+
+    def test_device_manager_get_screen_force_fresh_bypasses_cache(self):
+        dm = DeviceManager(wda_url="http://127.0.0.1:8100")
+        cached_img = Image.new("RGB", (50, 50), "black")
+        fresh_img = Image.new("RGB", (50, 50), "white")
+        dm._last_screenshot = cached_img
+        import time
+        dm._last_screenshot_ts = time.time()
+        dm.client = MagicMock()
+        dm.client.screenshot.return_value = fresh_img
+
+        self.assertIs(dm.get_screen(), cached_img)
+        self.assertIs(dm.get_screen(force_fresh=True), fresh_img)
+
+    def test_vision_ocr_caches_observations_across_calls_on_same_image(self):
+        from PIL import ImageDraw, ImageFont
+        ocr = VisionOCR()
+        if not ocr._has_vision:
+            self.skipTest("Apple Vision not available")
+        img = Image.new("RGB", (800, 1600), "white")
+        draw = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial.ttf", 36)
+        except Exception:
+            font = ImageFont.load_default()
+        draw.text((100, 50), "For You Following", fill="black", font=font)
+
+        with patch.object(ocr, "_prepare_cgimage", wraps=ocr._prepare_cgimage) as prep_spy:
+            obs = ocr.extract_observations(img)
+            txt = ocr.extract_text(img)
+            hdr = ocr.extract_header_text(img)
+            self.assertEqual(prep_spy.call_count, 1)
+            self.assertGreater(len(obs), 0)
+            self.assertIn("for you", txt.lower())
+            self.assertIn("for you", hdr.lower())
+
+    def test_wda_client_sets_screenshot_quality_and_fast_is_alive(self):
+        client = WDAClient("http://127.0.0.1:8100")
+        client.session_id = "sess_123"
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        client.http = MagicMock()
+        client.http.post.return_value = mock_resp
+
+        client._apply_session_settings()
+        client.http.post.assert_called_once()
+        sent_settings = client.http.post.call_args.kwargs["json"]["settings"]
+        self.assertEqual(sent_settings["screenshotQuality"], 2)
+        self.assertTrue(client._settings_applied)
+
+        with patch("src.bridge.wda_client.requests.get", side_effect=OSError("refused")) as req_get:
+            self.assertFalse(client.is_alive())
+            req_get.assert_called_once()
+
+    def test_step4_motion_fallback_with_real_screen_detector(self):
+        from PIL import ImageDraw
+        real_ocr = MagicMock()
+        real_ocr.extract_observations.return_value = []
+        real_ocr.extract_header_text.return_value = "ausomgallop"
+
+        # Non-uniform frames so is_transition_frame is False and compute_visual_difference > 0.05
+        frame_a = Image.new("RGB", (393, 852), (30, 40, 50))
+        ImageDraw.Draw(frame_a).rectangle([50, 200, 300, 600], fill=(10, 20, 30))
+        frame_b = Image.new("RGB", (393, 852), (210, 220, 230))
+        ImageDraw.Draw(frame_b).rectangle([50, 200, 300, 600], fill=(240, 250, 255))
+
+        step_texts = [
+            "for you following home profile",  # Step 0
+            "you may like",                    # Step 1 poll
+            "ausomgallop",                     # Step 2 header+text
+            "top videos users",                # Step 3 poll
+            "neutral screen text",             # Step 4 post_screen (not search_video_open -> uses motion fallback)
+            "for you following home profile",  # Step 6 nav
+        ]
+        idx = {"step": 0}
+
+        def fake_get_screen(*_args, **_kwargs):
+            # Sequence of calls across steps: Step0, Step1, Step2, Step3, Step4_post, Step4_motion, Step5_dwell, Step6
+            seq = [frame_a, frame_a, frame_a, frame_a, frame_a, frame_b, frame_a, frame_a]
+            cur = min(idx["step"], len(seq) - 1)
+            img = seq[cur]
+            idx["step"] += 1
+            return img
+
+        def fake_extract_text(_img, **_kwargs):
+            # Map dm call count to stage text
+            s = idx["step"]
+            if s <= 1:
+                return step_texts[0]
+            if s == 2:
+                return step_texts[1]
+            if s == 3:
+                return step_texts[2]
+            if s == 4:
+                return step_texts[3]
+            if s <= 6:
+                return step_texts[4]
+            return step_texts[5]
+
+        real_ocr.extract_text.side_effect = fake_extract_text
+        real_detector = ScreenDetector(real_ocr)
+        dm = MagicMock()
+        dm.get_screen.side_effect = fake_get_screen
+
+        with patch("time.sleep", return_value=None):
+            ok = self.trainer.perform_search_seeding(
+                client=self.mock_client,
+                gesture=self.mock_gesture,
+                term="ausomgallop",
+                videos_to_watch=1,
+                dwell_min_sec=0.0,
+                dwell_max_sec=0.0,
+                device_manager=dm,
+                detector=real_detector,
+            )
+        self.assertTrue(ok)
 
 
 if __name__ == "__main__":

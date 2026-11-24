@@ -1216,12 +1216,17 @@ class ScreenDetector:
         content_sig = self.extract_content_signature(screen_image)
         return like_count, content_sig
 
-    def compute_visual_difference(self, before_image: Image.Image, after_image: Image.Image) -> Tuple[float, bool]:
+    def compute_visual_difference(
+        self,
+        before_image: Image.Image,
+        after_image: Image.Image,
+        min_diff: float = 0.18,
+    ) -> Tuple[float, bool]:
         """
         Computes visual perceptual difference between two screenshots focusing on the central video viewport.
         Avoids top status bar / header tabs and bottom navigation bar.
         Returns (difference_score, is_changed) where score is in [0.0, 1.0].
-        A score >= 0.18 indicates significant visual scene change (new video).
+        A score >= min_diff (default 0.18) indicates significant visual scene change (new video).
         """
         if not before_image or not after_image:
             return 1.0, True
@@ -1247,7 +1252,7 @@ class ScreenDetector:
         rgb_diff = float(np.mean(np.abs(rgb1 - rgb2)))
 
         score = float(0.5 * g_diff + 0.5 * rgb_diff)
-        is_changed = score >= 0.18
+        is_changed = score >= min_diff
         return score, is_changed
 
     def did_video_change(
@@ -1258,6 +1263,7 @@ class ScreenDetector:
         after_metrics: Optional[Dict[str, str]] = None,
         before_likes: Optional[str] = None,
         before_sig: Optional[str] = None,
+        min_diff: Optional[float] = None,
     ) -> Tuple[bool, str]:
         """
         Multi-modal video change verification:
@@ -1303,7 +1309,10 @@ class ScreenDetector:
 
         # 3. Visual perceptual difference
         if before_image and after_image:
-            diff_score, is_vis_changed = self.compute_visual_difference(before_image, after_image)
+            threshold = min_diff if (min_diff is not None and 0.0 < min_diff < 1.0) else 0.18
+            diff_score, is_vis_changed = self.compute_visual_difference(
+                before_image, after_image, min_diff=threshold
+            )
             if is_vis_changed:
                 return True, f"Visual changed (diff={diff_score:.2f})"
             else:

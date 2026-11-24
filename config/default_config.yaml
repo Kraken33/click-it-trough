@@ -44,6 +44,16 @@ niche:
   - dualtron
   - ninebot
   - teverun
+  - trottinette electrique puissante
+  - escooter p settings
+  - escooter speed unlock
+  - segway zt3 pro
+  - kaabo wolf king
+  - inmotion rs
+  - stark varg top speed
+  - 72v escooter build
+  - escooter wheelie
+  - minimotors rovoron
   target_keywords:
   - kukirin
   - ausom
@@ -76,6 +86,18 @@ niche:
   - dualtron
   - ninebot
   - teverun
+  - minimotors
+  - rovoron
+  - segway
+  - trottinetteelectrique
+  - psettings
+  - zt3
+  - kaabo
+  - inmotion
+  - starkvarg
+  - escooterlife
+  - fieldweakening
+  - bms
   seed_videos_min: 2
   seed_videos_max: 5
   seed_video_dwell_min_sec: 7

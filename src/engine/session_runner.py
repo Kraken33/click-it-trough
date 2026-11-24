@@ -32,6 +32,9 @@ class SessionState(str, Enum):
 @dataclass
 class SessionStats:
     session_id: str = ""
+    device_id: str = "default"
+    account_id: str = "default"
+    account_handle: str = ""
     start_time: str = ""
     duration_seconds: int = 0
     videos_watched: int = 0
@@ -62,10 +65,17 @@ class SessionRunner:
         device_manager: Optional[DeviceManager] = None,
         on_status_update: Optional[Callable[[Dict[str, Any]], None]] = None,
         db: Optional[Any] = None,
+        device_id: str = "default",
+        account_id: str = "default",
+        account_handle: str = "",
     ):
         self.config = config
+        self.device_id = device_id or "default"
+        self.account_id = account_id or "default"
+        self.account_handle = account_handle or ""
         self.device_manager = device_manager or DeviceManager(
-            wda_url=config.get("device", {}).get("wda_url", "http://localhost:8100")
+            wda_url=config.get("device", {}).get("wda_url", "http://localhost:8100"),
+            udid=None if self.device_id == "default" else self.device_id,
         )
         self.wda = self.device_manager.client
         self.on_status_update = on_status_update
@@ -83,7 +93,8 @@ class SessionRunner:
                 self.db = None
 
         # Vision & Safety Components
-        self.ocr = VisionOCR()
+        recognition_level = config.get("vision", {}).get("recognition_level", "accurate")
+        self.ocr = VisionOCR(recognition_level=recognition_level)
         self.detector = ScreenDetector(self.ocr)
         self.safety = SafetySentinel(
             screenshot_dir=config.get("safety", {}).get("screenshot_dir", "logs/captchas"),
@@ -114,7 +125,11 @@ class SessionRunner:
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._skip_flag = threading.Event()
-        self.stats = SessionStats()
+        self.stats = SessionStats(
+            device_id=self.device_id,
+            account_id=self.account_id,
+            account_handle=self.account_handle,
+        )
 
     def update_config(self, new_config: Dict[str, Any]):
         """Dynamically updates running configuration parameters from Web UI."""
@@ -122,6 +137,9 @@ class SessionRunner:
         niche_cfg = self.config.get("niche", {})
         self.trainer.target_keywords = [k.lower().strip() for k in niche_cfg.get("target_keywords", [])]
         self.trainer.seed_terms = niche_cfg.get("seed_terms", [])
+        vision_level = self.config.get("vision", {}).get("recognition_level")
+        if vision_level and hasattr(self, "ocr"):
+            self.ocr.recognition_level = vision_level
 
     def get_stats(self) -> Dict[str, Any]:
         """Returns snapshot of current session metrics."""
@@ -138,11 +156,21 @@ class SessionRunner:
             except Exception as e:
                 logger.debug(f"Broadcast error: {e}")
 
-    def start(self, duration_minutes: Optional[int] = None) -> bool:
+    def start(
+        self,
+        duration_minutes: Optional[int] = None,
+        account_id: Optional[str] = None,
+        account_handle: Optional[str] = None,
+    ) -> bool:
         """Starts the warming session in a background worker thread."""
         if self._thread and self._thread.is_alive():
             logger.warning("Session is already running.")
             return False
+
+        if account_id is not None:
+            self.account_id = account_id
+        if account_handle is not None:
+            self.account_handle = account_handle
 
         self._stop_event.clear()
         self._pause_event.clear()
@@ -154,7 +182,10 @@ class SessionRunner:
         follow_target = random.randint(min(f_min, f_max), max(f_min, f_max))
 
         self.stats = SessionStats(
-            session_id=datetime.now().strftime("sess_%Y%m%d_%H%M%S"),
+            session_id=datetime.now().strftime("sess_%Y%m%d_%H%M%S_%f")[:24],
+            device_id=self.device_id,
+            account_id=self.account_id,
+            account_handle=self.account_handle,
             start_time=datetime.now().isoformat(),
             session_follow_target=follow_target,
             state=SessionState.RUNNING,
@@ -168,6 +199,8 @@ class SessionRunner:
                     start_time=self.stats.start_time,
                     target_keywords=self.trainer.target_keywords,
                     session_follow_target=follow_target,
+                    device_id=self.device_id,
+                    account_id=self.account_id,
                 )
             except Exception as e:
                 logger.error(f"Failed to record session start in DB: {e}")
@@ -1107,9 +1140,16 @@ class SessionRunner:
         self.ensure_app_open()
 
         start_ts = time.time()
+        elapsed = 0
         max_duration_sec = (duration_minutes * 60) if duration_minutes else None
         probs = self.config.get("probabilities", {})
         safety_cfg = self.config.get("safety", {})
+        prior_usage = {"videos_watched": 0, "likes_count": 0, "favorites_count": 0, "follows_count": 0}
+        if self.db and hasattr(self.db, "get_today_usage"):
+            try:
+                prior_usage = self.db.get_today_usage(account_id=self.stats.account_id)
+            except Exception as e:
+                logger.debug(f"Could not fetch prior daily usage: {e}")
 
         try:
             # 3. Schedule randomized niche searches during the session (if enabled)
@@ -1158,9 +1198,11 @@ class SessionRunner:
                     self._broadcast_status("Session reached target duration.")
                     break
 
-                # Check daily safety caps
-                if self.stats.videos_watched >= safety_cfg.get("max_daily_videos", 150):
-                    self._broadcast_status("Daily video safety limit reached.")
+                # Check daily safety caps (per account across today's sessions)
+                today_videos = prior_usage.get("videos_watched", 0) + self.stats.videos_watched
+                if today_videos >= safety_cfg.get("max_daily_videos", 150):
+                    handle_note = f" for @{self.stats.account_handle}" if self.stats.account_handle else ""
+                    self._broadcast_status(f"Daily video safety limit reached{handle_note}.")
                     break
 
                 # Vision & Niche Detection (enabled by default)
@@ -1243,7 +1285,8 @@ class SessionRunner:
                         like_max = float(probs.get("like_base_max", probs.get("like_base", 0.15)))
                     like_threshold = random.uniform(min(like_min, like_max), max(like_min, like_max))
 
-                    if random.random() < like_threshold and self.stats.likes_count < safety_cfg.get("max_daily_likes", 35):
+                    today_likes = prior_usage.get("likes_count", 0) + self.stats.likes_count
+                    if random.random() < like_threshold and today_likes < safety_cfg.get("max_daily_likes", 35):
                         # Randomized double-tap vs icon ratio
                         dt_min = float(probs.get("double_tap_ratio_min", probs.get("double_tap_ratio", 0.70)))
                         dt_max = float(probs.get("double_tap_ratio_max", probs.get("double_tap_ratio", 0.85)))
@@ -1271,7 +1314,8 @@ class SessionRunner:
                         fav_max = float(probs.get("favorite_base_max", probs.get("favorite_base", 0.04)))
                     fav_threshold = random.uniform(min(fav_min, fav_max), max(fav_min, fav_max))
 
-                    if random.random() < fav_threshold and self.stats.favorites_count < safety_cfg.get("max_daily_favorites", 15):
+                    today_favorites = prior_usage.get("favorites_count", 0) + self.stats.favorites_count
+                    if random.random() < fav_threshold and today_favorites < safety_cfg.get("max_daily_favorites", 15):
                         self._broadcast_status("Bookmarking video (Favorite ⭐)")
                         self.gesture.tap_bookmark_icon()
                         self.stats.favorites_count += 1
@@ -1322,10 +1366,11 @@ class SessionRunner:
                     if follow_cfg.get("enabled", True) and not self._stop_event.is_set():
                         min_tags = int(follow_cfg.get("min_matched_tags", 2))
                         max_daily_follows = int(safety_cfg.get("max_daily_follows", 15))
+                        today_follows = prior_usage.get("follows_count", 0) + self.stats.follows_count
                         if (
                             len(matched_kws) >= min_tags
                             and self.stats.follows_count < self.stats.session_follow_target
-                            and self.stats.follows_count < max_daily_follows
+                            and today_follows < max_daily_follows
                         ):
                             prob_min = float(follow_cfg.get("follow_probability_min", 0.50))
                             prob_max = float(follow_cfg.get("follow_probability_max", 0.70))
@@ -1431,8 +1476,9 @@ class SessionRunner:
                 exit_reason = "Halted by Safety Sentinel (CAPTCHA)"
             elif max_duration_sec and elapsed >= max_duration_sec:
                 exit_reason = "Target duration reached"
-            elif self.stats.videos_watched >= safety_cfg.get("max_daily_videos", 150):
-                exit_reason = "Daily safety limit reached"
+            elif (prior_usage.get("videos_watched", 0) + self.stats.videos_watched) >= safety_cfg.get("max_daily_videos", 150):
+                handle_note = f" for @{self.stats.account_handle}" if self.stats.account_handle else ""
+                exit_reason = f"Daily safety limit reached{handle_note}"
 
             final_state_str = "CAPTCHA_HALTED" if prev_state == SessionState.CAPTCHA_HALTED else "STOPPED"
             self.stats.state = SessionState.STOPPED

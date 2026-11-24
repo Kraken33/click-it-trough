@@ -1,3 +1,4 @@
+from typing import Optional
 import logging
 import os
 import sys
@@ -6,6 +7,7 @@ import typer
 import uvicorn
 import yaml
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -51,26 +53,56 @@ def doctor(
     except Exception as e:
         table.add_row("Apple Vision OCR", "❌ Error", str(e))
 
-    # 4. Check USB Device & WDA
+    # 4. Check All Connected iOS Devices & WDA
     try:
         with open(config_file, "r") as f:
             cfg = yaml.safe_load(f)
+        from src.bridge.device_discovery import DeviceDiscovery
         from src.bridge.device_manager import DeviceManager
-        mgr = DeviceManager(wda_url=cfg.get("device", {}).get("wda_url", "http://localhost:8100"))
-        status = mgr.check_connection()
 
-        usb_count = status.get("usb_devices_count", 0)
-        if usb_count > 0:
-            dev_str = ", ".join([d.get("udid", "")[:12] + "..." for d in status.get("usb_devices", [])])
-            table.add_row("USB iPhone Connection", f"✅ Found {usb_count} Device(s)", dev_str)
+        discovered = DeviceDiscovery().discover_devices(probe_wda=True)
+        if discovered:
+            for idx, dev in enumerate(discovered, start=1):
+                udid = dev.get("udid", "")
+                name = dev.get("name", "iPhone")
+                model = dev.get("model", "")
+                tunnel_ip = dev.get("tunnel_ip", "")
+                conn_label = "USB" if dev.get("attached_physically") else "Remote/Paired"
+                table.add_row(
+                    f"iOS Device #{idx} ({name})",
+                    f"✅ {conn_label}" if dev.get("connected") else "⚠️ Not Connected",
+                    f"{udid} ({model})" if model else udid,
+                )
+                if dev.get("wda_alive"):
+                    sz = dev.get("screen_size") or {}
+                    sz_str = f"{sz.get('width')}x{sz.get('height')} pt" if sz else "Ready"
+                    table.add_row(
+                        f"WDA #{idx} ({udid[:12]}...)",
+                        "✅ Online & Ready",
+                        f"{escape(str(dev.get('wda_url') or ''))} ({sz_str})",
+                    )
+                else:
+                    hint = f"Tunnel [{tunnel_ip}]" if tunnel_ip else "Run WDA + ./scripts/start_tunnel.sh --all"
+                    table.add_row(
+                        f"WDA #{idx} ({udid[:12]}...)",
+                        "❌ Offline",
+                        escape(hint),
+                    )
         else:
-            table.add_row("USB iPhone Connection", "⚠️ No Devices Detected", "Plug in iPhone and unlock")
+            mgr = DeviceManager(wda_url=cfg.get("device", {}).get("wda_url", "http://localhost:8100"))
+            status = mgr.check_connection()
+            usb_count = status.get("usb_devices_count", 0)
+            if usb_count > 0:
+                dev_str = ", ".join([d.get("udid", "")[:12] + "..." for d in status.get("usb_devices", [])])
+                table.add_row("USB iPhone Connection", f"✅ Found {usb_count} Device(s)", dev_str)
+            else:
+                table.add_row("USB iPhone Connection", "⚠️ No Devices Detected", "Plug in iPhone and unlock")
 
-        if status.get("wda_alive"):
-            sz = status.get("screen_size", {})
-            table.add_row("WebDriverAgent (WDA)", "✅ Online & Ready", f"Port 8100 ({sz.get('width')}x{sz.get('height')} pt)")
-        else:
-            table.add_row("WebDriverAgent (WDA)", "❌ Offline (Port 8100)", "Run ./scripts/start_tunnel.sh")
+            if status.get("wda_alive"):
+                sz = status.get("screen_size", {})
+                table.add_row("WebDriverAgent (WDA)", "✅ Online & Ready", f"Port 8100 ({sz.get('width')}x{sz.get('height')} pt)")
+            else:
+                table.add_row("WebDriverAgent (WDA)", "❌ Offline (Port 8100)", "Run ./scripts/start_tunnel.sh")
     except Exception as e:
         table.add_row("Device Bridge", "❌ Error", str(e))
 
@@ -138,6 +170,8 @@ def test_touch(
 def warm(
     duration: int = typer.Option(15, help="Session duration in minutes"),
     config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
+    device: Optional[str] = typer.Option(None, "--device", "-d", help="Target device UDID"),
+    account: Optional[str] = typer.Option(None, "--account", "-a", help="Target TikTok @handle on device"),
 ):
     """
     Runs a headless TikTok warming session directly from the terminal.
@@ -145,11 +179,57 @@ def warm(
     with open(config_file, "r") as f:
         cfg = yaml.safe_load(f)
 
+    from src.bridge.device_manager import DeviceManager
+    from src.engine.account_switcher import AccountSwitcher
     from src.engine.session_runner import SessionRunner
-    runner = SessionRunner(config=cfg)
+    from src.storage.session_db import SessionDatabase
 
-    console.print(f"[bold green]Starting {duration}-minute headless warming session...[/bold green]")
-    runner.start(duration_minutes=duration)
+    db = SessionDatabase()
+    wda_url = cfg.get("device", {}).get("wda_url", "http://localhost:8100")
+    device_id = device or "default"
+    if device:
+        dev_rec = db.get_device(device)
+        if dev_rec and dev_rec.get("wda_url"):
+            wda_url = dev_rec["wda_url"]
+
+    mgr = DeviceManager(wda_url=wda_url, udid=device)
+    account_id = "default"
+    account_handle = (account or "").strip().lstrip("@")
+    if account_handle:
+        for acct in db.get_accounts(device_id):
+            if acct.get("handle", "").lower() == account_handle.lower():
+                account_id = acct["account_id"]
+                from src.engine.fleet_manager import deep_merge
+                cfg = deep_merge(cfg, acct.get("config_overrides") or {})
+                break
+
+    runner = SessionRunner(
+        config=cfg,
+        device_manager=mgr,
+        db=db,
+        device_id=device_id,
+        account_id=account_id,
+        account_handle=account_handle,
+    )
+
+    if account_handle:
+        console.print(f"[cyan]Switching TikTok account to @{account_handle}...[/cyan]")
+        switcher = AccountSwitcher(
+            device_manager=mgr,
+            gesture=runner.gesture,
+            ocr=runner.ocr,
+            detector=runner.detector,
+            ensure_app_open_fn=runner.ensure_app_open,
+            recover_to_feed_fn=runner.recover_to_feed,
+        )
+        ok, msg = switcher.switch_to_account(account_handle)
+        if not ok:
+            console.print(f"[bold red]❌ Account switch failed: {msg}[/bold red]")
+            raise typer.Exit(1)
+        console.print(f"[green]✅ {msg}[/green]")
+
+    console.print(f"[bold green]Starting {duration}-minute headless warming session ({device_id})...[/bold green]")
+    runner.start(duration_minutes=duration, account_id=account_id, account_handle=account_handle)
 
     try:
         while runner.stats.state == "RUNNING":

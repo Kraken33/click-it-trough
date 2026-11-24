@@ -1,0 +1,614 @@
+import copy
+from datetime import datetime
+import logging
+import random
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from ..bridge.device_discovery import DeviceDiscovery, WDALauncher
+from ..bridge.device_manager import DeviceManager
+from ..storage.session_db import SessionDatabase
+from .account_switcher import AccountSwitcher
+from .scheduler import DeviceScheduler
+from .session_runner import SessionRunner, SessionState
+
+logger = logging.getLogger(__name__)
+
+
+def deep_merge(base: Dict[str, Any], overrides: Dict[str, Any]) -> Dict[str, Any]:
+    """Returns a fresh deep merge of overrides onto base without mutating base."""
+    result = copy.deepcopy(base)
+    if not isinstance(overrides, dict):
+        return result
+    for k, v in overrides.items():
+        if isinstance(v, dict) and isinstance(result.get(k), dict):
+            result[k] = deep_merge(result[k], v)
+        else:
+            result[k] = copy.deepcopy(v)
+    return result
+
+
+class DeviceWorker:
+    """Encapsulates all runtime state and actors for a single physical iPhone."""
+
+    def __init__(
+        self,
+        device_id: str,
+        device_manager: DeviceManager,
+        runner: SessionRunner,
+        switcher: AccountSwitcher,
+        scheduler: DeviceScheduler,
+    ):
+        self.device_id = device_id
+        self.device_manager = device_manager
+        self.runner = runner
+        self.switcher = switcher
+        self.scheduler = scheduler
+        self.device_lock = threading.Lock()
+        self.batch_thread: Optional[threading.Thread] = None
+        self.batch_stop_event = threading.Event()
+        self.wda_alive_cached: bool = False
+        self.wda_alive_ts: float = 0.0
+        self.batch_state: Dict[str, Any] = {
+            "active": False,
+            "queue": [],
+            "completed": [],
+            "current_account_id": "",
+            "cooldown_remaining_sec": 0,
+            "status_text": "",
+        }
+
+
+class FleetManager:
+    """
+    Coordinates parallel execution across multiple physical iPhones and
+    serialized/scheduled execution across multiple TikTok accounts per iPhone.
+    """
+
+    def __init__(
+        self,
+        base_config: Dict[str, Any],
+        config_path: str,
+        db: SessionDatabase,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        default_device_manager: Optional[DeviceManager] = None,
+        default_runner: Optional[SessionRunner] = None,
+        discovery: Optional[DeviceDiscovery] = None,
+        wda_launcher: Optional[WDALauncher] = None,
+    ):
+        self.base_config = base_config
+        self.config_path = config_path
+        self.db = db
+        self.on_event = on_event
+        self.discovery = discovery or DeviceDiscovery()
+        self.wda_launcher = wda_launcher or WDALauncher()
+        self._default_device_manager = default_device_manager
+        self._default_runner = default_runner
+        self.workers: Dict[str, DeviceWorker] = {}
+        self._workers_lock = threading.Lock()
+        self._bootstrap_from_db()
+
+    def _emit_event(self, payload: Dict[str, Any]):
+        if self.on_event:
+            try:
+                self.on_event(payload)
+            except Exception as e:
+                logger.debug(f"FleetManager event emit error: {e}")
+
+    def _build_worker_for_device(
+        self,
+        dev: Dict[str, Any],
+        use_injected_defaults: bool = False,
+    ) -> DeviceWorker:
+        device_id = dev["device_id"]
+        wda_url = dev.get("wda_url") or (
+            f"http://127.0.0.1:{dev.get('local_port', 8100)}"
+        )
+
+        if use_injected_defaults and self._default_device_manager is not None:
+            dm = self._default_device_manager
+        else:
+            dm = DeviceManager(
+                wda_url=wda_url,
+                udid=None if device_id == "default" else device_id,
+            )
+
+        def on_runner_update(stats_dict: Dict[str, Any]):
+            self._emit_event({
+                "type": "device_stats",
+                "device_id": device_id,
+                "account_id": stats_dict.get("account_id", ""),
+                "data": stats_dict,
+            })
+
+        if use_injected_defaults and self._default_runner is not None:
+            runner = self._default_runner
+        else:
+            dev_cfg = copy.deepcopy(self.base_config)
+            dev_cfg.setdefault("device", {})
+            dev_cfg["device"]["wda_url"] = wda_url
+            if dev.get("bundle_id"):
+                dev_cfg["device"]["bundle_id"] = dev["bundle_id"]
+            if dev.get("screen_width"):
+                dev_cfg["device"]["screen_width"] = dev["screen_width"]
+            if dev.get("screen_height"):
+                dev_cfg["device"]["screen_height"] = dev["screen_height"]
+
+            active_acct_id = dev.get("active_account_id") or "default"
+            active_acct = self.db.get_account(active_acct_id) if active_acct_id else None
+            if active_acct:
+                dev_cfg = deep_merge(dev_cfg, active_acct.get("config_overrides") or {})
+
+            runner = SessionRunner(
+                config=dev_cfg,
+                device_manager=dm,
+                on_status_update=on_runner_update,
+                db=self.db,
+                device_id=device_id,
+                account_id=active_acct_id,
+                account_handle=active_acct["handle"] if active_acct else "",
+            )
+
+        switcher = AccountSwitcher(
+            device_manager=dm,
+            gesture=runner.gesture,
+            ocr=runner.ocr,
+            detector=runner.detector,
+            ensure_app_open_fn=runner.ensure_app_open,
+            recover_to_feed_fn=runner.recover_to_feed,
+        )
+        scheduler = DeviceScheduler(device_id=device_id, fleet_manager=self, db=self.db)
+        return DeviceWorker(
+            device_id=device_id,
+            device_manager=dm,
+            runner=runner,
+            switcher=switcher,
+            scheduler=scheduler,
+        )
+
+    def _bootstrap_from_db(self):
+        devices = self.db.get_devices()
+        if not isinstance(devices, list) or not devices:
+            dev_cfg = self.base_config.get("device", {})
+            seeded = self.db.upsert_device(
+                device_id="default",
+                name="Primary iPhone",
+                model="",
+                wda_url=dev_cfg.get("wda_url", "http://localhost:8100"),
+                local_port=8100,
+                bundle_id=dev_cfg.get("bundle_id", "com.zhiliaoapp.musically"),
+                screen_width=int(dev_cfg.get("screen_width", 393)),
+                screen_height=int(dev_cfg.get("screen_height", 852)),
+                enabled=True,
+            )
+            self.db.create_account(
+                device_id="default",
+                handle="default",
+                display_name="Primary Account",
+                account_id="default",
+            )
+            reloaded = self.db.get_device("default")
+            devices = [reloaded if isinstance(reloaded, dict) and reloaded else (seeded if isinstance(seeded, dict) and seeded else {"device_id": "default", "wda_url": dev_cfg.get("wda_url", "http://localhost:8100"), "local_port": 8100})]
+
+        for idx, dev in enumerate(devices):
+            use_defaults = (dev["device_id"] == "default") or (
+                idx == 0 and (self._default_runner is not None or self._default_device_manager is not None)
+            )
+            self.workers[dev["device_id"]] = self._build_worker_for_device(dev, use_injected_defaults=use_defaults)
+
+    def ensure_worker(self, device_id: str) -> DeviceWorker:
+        with self._workers_lock:
+            if device_id in self.workers:
+                return self.workers[device_id]
+            dev = self.db.get_device(device_id)
+            if not dev:
+                raise KeyError(f"Unknown device: {device_id}")
+            worker = self._build_worker_for_device(dev, use_injected_defaults=False)
+            self.workers[device_id] = worker
+            return worker
+
+    def get_worker(self, device_id: Optional[str] = None) -> DeviceWorker:
+        with self._workers_lock:
+            if device_id is None:
+                if "default" in self.workers:
+                    return self.workers["default"]
+                if self.workers:
+                    return next(iter(self.workers.values()))
+                raise KeyError("No devices registered")
+            if device_id in self.workers:
+                return self.workers[device_id]
+        return self.ensure_worker(device_id)
+
+    def remove_worker(self, device_id: str):
+        with self._workers_lock:
+            worker = self.workers.pop(device_id, None)
+        if worker:
+            worker.batch_stop_event.set()
+            worker.scheduler.stop()
+            try:
+                worker.runner.stop()
+            except Exception:
+                pass
+
+    def get_effective_config(self, account_id: Optional[str]) -> Dict[str, Any]:
+        if not account_id:
+            return copy.deepcopy(self.base_config)
+        acct = self.db.get_account(account_id)
+        if not acct:
+            return copy.deepcopy(self.base_config)
+        return deep_merge(self.base_config, acct.get("config_overrides") or {})
+
+    def start_schedulers(self):
+        for worker in list(self.workers.values()):
+            worker.scheduler.start()
+
+    def stop_schedulers(self):
+        for worker in list(self.workers.values()):
+            worker.scheduler.stop()
+
+    def discover_and_sync_devices(self, probe_wda: bool = True) -> List[Dict[str, Any]]:
+        """
+        Runs DeviceDiscovery, registers newly found physical iPhones in SQLite,
+        assigns non-conflicting local ports, and initializes DeviceWorkers.
+        """
+        discovered = self.discovery.discover_devices(probe_wda=probe_wda)
+        existing = {d["device_id"]: d for d in self.db.get_devices()}
+        used_ports = {int(d.get("local_port", 8100)) for d in existing.values() if d["device_id"] != "default"}
+
+        # Clean up unused empty placeholder 'default' device when real hardware is found
+        if discovered and "default" in existing and len(existing) == 1:
+            default_sessions = self.db.get_sessions(limit=1, device_id="default")
+            default_accts = self.db.get_accounts("default")
+            is_unused_placeholder = (
+                not default_sessions
+                and len(default_accts) == 1
+                and default_accts[0]["account_id"] == "default"
+                and not (default_accts[0].get("config_overrides"))
+            )
+            if is_unused_placeholder and self._default_runner is None:
+                self.remove_worker("default")
+                self.db.delete_device("default")
+                existing.pop("default", None)
+
+        next_port = 8100
+        for dev in discovered:
+            udid = dev["udid"]
+            if udid in existing:
+                local_port = int(existing[udid].get("local_port", 8100))
+                display_name = existing[udid].get("name") or dev["name"]
+                bundle_id = existing[udid].get("bundle_id") or self.base_config.get("device", {}).get(
+                    "bundle_id", "com.zhiliaoapp.musically"
+                )
+            else:
+                while next_port in used_ports:
+                    next_port += 1
+                local_port = next_port
+                used_ports.add(local_port)
+                display_name = dev["name"] or f"iPhone ({udid[:8]})"
+                bundle_id = self.base_config.get("device", {}).get("bundle_id", "com.zhiliaoapp.musically")
+
+            wda_url = dev.get("wda_url") or existing.get(udid, {}).get("wda_url") or f"http://127.0.0.1:{local_port}"
+            sz = dev.get("screen_size") or {}
+            sw = int(sz.get("width") or existing.get(udid, {}).get("screen_width", 393))
+            sh = int(sz.get("height") or existing.get(udid, {}).get("screen_height", 852))
+
+            saved = self.db.upsert_device(
+                device_id=udid,
+                name=display_name,
+                model=dev.get("model", ""),
+                wda_url=wda_url,
+                local_port=local_port,
+                tunnel_ip=dev.get("tunnel_ip", ""),
+                bundle_id=bundle_id,
+                screen_width=sw,
+                screen_height=sh,
+                enabled=existing.get(udid, {}).get("enabled", True),
+            )
+            # Ensure device has at least one default account
+            if not self.db.get_accounts(udid):
+                self.db.create_account(
+                    device_id=udid,
+                    handle="main",
+                    display_name="Main Account",
+                )
+
+            worker = self.ensure_worker(udid)
+            worker.device_manager.wda_url = saved["wda_url"]
+            if worker.device_manager.client.base_url != saved["wda_url"]:
+                from ..bridge.wda_client import WDAClient
+                worker.device_manager.client = WDAClient(base_url=saved["wda_url"])
+                worker.runner.wda = worker.device_manager.client
+                worker.runner.gesture.client = worker.device_manager.client
+            worker.scheduler.start()
+
+        return self.get_devices_enriched(discovered=discovered)
+
+    def get_devices_enriched(self, discovered: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+        """Returns registered DB devices enriched with live stats, accounts, WDA status, and schedule."""
+        live_by_udid: Dict[str, Dict[str, Any]] = {}
+        if discovered is not None:
+            for d in discovered:
+                live_by_udid[d["udid"]] = d
+
+        devices = self.db.get_devices()
+        enriched: List[Dict[str, Any]] = []
+        for dev in devices:
+            did = dev["device_id"]
+            worker = self.ensure_worker(did)
+            accounts = self.db.get_accounts(did)
+            for acct in accounts:
+                acct["today_usage"] = self.db.get_today_usage(account_id=acct["account_id"])
+                eff_cfg = self.get_effective_config(acct["account_id"])
+                acct["daily_limits"] = {
+                    "max_daily_videos": eff_cfg.get("safety", {}).get("max_daily_videos", 150),
+                    "max_daily_likes": eff_cfg.get("safety", {}).get("max_daily_likes", 35),
+                    "max_daily_favorites": eff_cfg.get("safety", {}).get("max_daily_favorites", 15),
+                    "max_daily_follows": eff_cfg.get("safety", {}).get("max_daily_follows", 15),
+                }
+
+            live_info = live_by_udid.get(did)
+            if live_info:
+                wda_alive = bool(live_info.get("wda_alive"))
+                usb_connected = bool(live_info.get("attached_physically"))
+                worker.wda_alive_cached = wda_alive
+                worker.wda_alive_ts = time.time()
+            else:
+                usb_connected = False
+                now = time.time()
+                if (now - worker.wda_alive_ts) < 8.0:
+                    wda_alive = worker.wda_alive_cached
+                else:
+                    client = getattr(worker.device_manager, "client", None)
+                    wda_alive = bool(client and client.is_alive())
+                    worker.wda_alive_cached = wda_alive
+                    worker.wda_alive_ts = now
+
+            stats = worker.runner.get_stats()
+            wda_launch = self.wda_launcher.get_status(did) if did != "default" else {"status": "stopped"}
+
+            enriched.append({
+                **dev,
+                "wda_alive": wda_alive,
+                "usb_connected": usb_connected,
+                "wda_launch": wda_launch,
+                "accounts": accounts,
+                "session": stats,
+                "batch": dict(worker.batch_state),
+                "scheduler": {
+                    "enabled": worker.scheduler.enabled,
+                    "upcoming": worker.scheduler.get_upcoming_sessions(),
+                },
+            })
+        return enriched
+
+    def switch_account(self, device_id: str, account_id: str) -> Tuple[bool, str]:
+        worker = self.get_worker(device_id)
+        acct = self.db.get_account(account_id)
+        if not acct or acct["device_id"] != device_id:
+            return False, f"Account {account_id} does not belong to device {device_id}"
+
+        if worker.runner._thread and worker.runner._thread.is_alive():
+            return False, "Cannot switch accounts while a session is running on this device"
+
+        if not worker.device_lock.acquire(blocking=False):
+            return False, "Device is currently busy"
+
+        try:
+            handle = acct.get("handle", "")
+            if not handle or handle.lower() in ("default", "main"):
+                self.db.set_device_active_account(device_id, account_id)
+                return True, f"Selected account '{acct.get('display_name') or handle}'"
+
+            ok, msg = worker.switcher.switch_to_account(handle)
+            if ok:
+                self.db.set_device_active_account(device_id, account_id)
+                eff_cfg = self.get_effective_config(account_id)
+                worker.runner.update_config(eff_cfg)
+                worker.runner.account_id = account_id
+                worker.runner.account_handle = handle
+                self._emit_event({
+                    "type": "device_stats",
+                    "device_id": device_id,
+                    "account_id": account_id,
+                    "data": worker.runner.get_stats(),
+                })
+            return ok, msg
+        finally:
+            worker.device_lock.release()
+
+    def start_account_session(
+        self,
+        device_id: str,
+        account_id: Optional[str] = None,
+        duration_minutes: int = 15,
+        skip_switch: bool = False,
+    ) -> Tuple[bool, str]:
+        worker = self.get_worker(device_id)
+        dev = self.db.get_device(device_id)
+        if not dev:
+            return False, f"Unknown device: {device_id}"
+
+        if worker.runner._thread and worker.runner._thread.is_alive():
+            return False, "Session already active on this device"
+
+        accounts = self.db.get_accounts(device_id)
+        if not account_id:
+            account_id = dev.get("active_account_id") or (accounts[0]["account_id"] if accounts else "default")
+
+        acct = self.db.get_account(account_id) if account_id else None
+        if account_id and account_id != "default" and not acct:
+            return False, f"Unknown account: {account_id}"
+
+        if not worker.device_lock.acquire(blocking=False):
+            return False, "Device is busy switching or running another operation"
+
+        try:
+            eff_cfg = self.get_effective_config(account_id) if acct else copy.deepcopy(self.base_config)
+            eff_cfg.setdefault("device", {})
+            eff_cfg["device"]["wda_url"] = dev.get("wda_url") or eff_cfg["device"].get("wda_url", "http://localhost:8100")
+            if dev.get("bundle_id"):
+                eff_cfg["device"]["bundle_id"] = dev["bundle_id"]
+            worker.runner.update_config(eff_cfg)
+
+            handle = acct["handle"] if acct else ""
+            should_switch = (
+                not skip_switch
+                and acct is not None
+                and bool(handle)
+                and handle.lower() not in ("default", "main")
+                and (len(accounts) > 1 or dev.get("active_account_id") != account_id)
+            )
+            if should_switch:
+                ok, msg = worker.switcher.switch_to_account(handle)
+                if not ok:
+                    return False, f"Account switch failed: {msg}"
+
+            if acct:
+                self.db.set_device_active_account(device_id, account_id)
+                self.db.update_account(account_id, last_warmed_at=datetime.now().isoformat())
+
+            started = worker.runner.start(
+                duration_minutes=duration_minutes,
+                account_id=account_id or "default",
+                account_handle=handle,
+            )
+            if not started:
+                return False, "Session failed to start"
+            return True, f"Started {duration_minutes}m session for @{handle or 'default'}"
+        finally:
+            worker.device_lock.release()
+
+    def start_sequential_accounts(
+        self,
+        device_id: str,
+        account_ids: Optional[List[str]] = None,
+        duration_minutes: int = 15,
+        cooldown_min_sec: int = 180,
+        cooldown_max_sec: int = 420,
+    ) -> Tuple[bool, str]:
+        worker = self.get_worker(device_id)
+        if worker.batch_thread and worker.batch_thread.is_alive():
+            return False, "Sequential multi-account batch is already running on this device"
+        if worker.runner._thread and worker.runner._thread.is_alive():
+            return False, "A session is already active on this device"
+
+        all_accts = [a for a in self.db.get_accounts(device_id) if a.get("enabled", True)]
+        if account_ids:
+            wanted = set(account_ids)
+            queue_accts = [a for a in all_accts if a["account_id"] in wanted]
+        else:
+            queue_accts = all_accts
+
+        if not queue_accts:
+            return False, "No enabled accounts found on this device"
+
+        worker.batch_stop_event.clear()
+        worker.batch_state = {
+            "active": True,
+            "queue": [a["account_id"] for a in queue_accts],
+            "completed": [],
+            "current_account_id": queue_accts[0]["account_id"],
+            "cooldown_remaining_sec": 0,
+            "status_text": f"Starting sequential batch ({len(queue_accts)} accounts)",
+        }
+
+        def _batch_loop():
+            try:
+                for idx, acct in enumerate(queue_accts):
+                    if worker.batch_stop_event.is_set():
+                        break
+
+                    aid = acct["account_id"]
+                    handle = acct.get("handle") or aid
+                    worker.batch_state["current_account_id"] = aid
+                    worker.batch_state["cooldown_remaining_sec"] = 0
+                    worker.batch_state["status_text"] = f"Running @{handle} ({idx + 1}/{len(queue_accts)})"
+
+                    ok, msg = self.start_account_session(
+                        device_id=device_id,
+                        account_id=aid,
+                        duration_minutes=duration_minutes,
+                    )
+                    if not ok:
+                        logger.warning(f"[{device_id}] Batch skipped @{handle}: {msg}")
+                        worker.batch_state["status_text"] = f"Skipped @{handle}: {msg}"
+                        continue
+
+                    while worker.runner._thread and worker.runner._thread.is_alive():
+                        if worker.batch_stop_event.is_set():
+                            worker.runner.stop()
+                            break
+                        time.sleep(1.0)
+
+                    worker.batch_state["completed"].append(aid)
+
+                    if idx < len(queue_accts) - 1 and not worker.batch_stop_event.is_set():
+                        c_min = min(cooldown_min_sec, cooldown_max_sec)
+                        c_max = max(cooldown_min_sec, cooldown_max_sec)
+                        cooldown = random.randint(c_min, c_max)
+                        for rem in range(cooldown, 0, -1):
+                            if worker.batch_stop_event.is_set():
+                                break
+                            worker.batch_state["cooldown_remaining_sec"] = rem
+                            worker.batch_state["status_text"] = f"Cooldown before next account ({rem}s)"
+                            time.sleep(1.0)
+            finally:
+                worker.batch_state["active"] = False
+                worker.batch_state["cooldown_remaining_sec"] = 0
+                worker.batch_state["current_account_id"] = ""
+                worker.batch_state["status_text"] = "Batch finished"
+
+        worker.batch_thread = threading.Thread(target=_batch_loop, daemon=True)
+        worker.batch_thread.start()
+        return True, f"Started sequential warming for {len(queue_accts)} account(s)"
+
+    def stop_device(self, device_id: str) -> bool:
+        worker = self.get_worker(device_id)
+        worker.batch_stop_event.set()
+        worker.runner.stop()
+        return True
+
+    def start_all_devices(self, duration_minutes: int = 15) -> Dict[str, Any]:
+        """Starts warming sessions on all enabled registered devices concurrently."""
+        devices = [d for d in self.db.get_devices() if d.get("enabled", True)]
+        results: Dict[str, Any] = {}
+        res_lock = threading.Lock()
+        threads: List[threading.Thread] = []
+
+        def _launch(dev: Dict[str, Any]):
+            did = dev["device_id"]
+            aid = dev.get("active_account_id") or None
+            ok, msg = self.start_account_session(did, account_id=aid, duration_minutes=duration_minutes)
+            with res_lock:
+                results[did] = {"started": ok, "message": msg, "account_id": aid or ""}
+
+        for dev in devices:
+            t = threading.Thread(target=_launch, args=(dev,), daemon=True)
+            t.start()
+            threads.append(t)
+
+        for t in threads:
+            t.join(timeout=30)
+
+        return results
+
+    def stop_all_devices(self) -> Dict[str, Any]:
+        results: Dict[str, Any] = {}
+        for did in list(self.workers.keys()):
+            results[did] = self.stop_device(did)
+        return results
+
+    def get_fleet_snapshot(self) -> Dict[str, Any]:
+        snapshot: Dict[str, Any] = {}
+        for did, worker in list(self.workers.items()):
+            snapshot[did] = {
+                "device_id": did,
+                "stats": worker.runner.get_stats(),
+                "batch": dict(worker.batch_state),
+                "scheduler": {
+                    "enabled": worker.scheduler.enabled,
+                    "upcoming": worker.scheduler.get_upcoming_sessions(),
+                },
+            }
+        return snapshot

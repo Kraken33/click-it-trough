@@ -1,8 +1,10 @@
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image
 
+from .device_discovery import DeviceDiscovery, parse_remote_browse_devices
 from .wda_client import WDAClient, WDAClientError
 
 logger = logging.getLogger(__name__)
@@ -11,14 +13,20 @@ logger = logging.getLogger(__name__)
 class DeviceManager:
     """
     Manages physical iPhone connection state, USB detection, and WDA health.
+    Can be bound to a specific device UDID for multi-device operation.
     """
 
-    def __init__(self, wda_url: str = "http://localhost:8100"):
+    def __init__(self, wda_url: str = "http://localhost:8100", udid: Optional[str] = None):
+        self.udid = udid
         self.wda_url = wda_url
         self.client = WDAClient(base_url=wda_url)
+        self._discovery = DeviceDiscovery()
         self._device_info: Dict[str, Any] = {}
         self._last_screenshot: Optional[Image.Image] = None
         self._last_screenshot_ts: float = 0.0
+        self._screenshot_lock = threading.Lock()
+        self._conn_cache: Optional[Dict[str, Any]] = None
+        self._conn_cache_ts: float = 0.0
 
     def list_usb_devices(self) -> List[Dict[str, Any]]:
         """Scans for connected iOS devices via pymobiledevice3."""
@@ -50,10 +58,13 @@ class DeviceManager:
         return devices
 
     def discover_tunnel_url(self) -> Optional[str]:
-        """Discovers iOS 17/18+ CoreDevice tunnel IP directly."""
+        """Discovers iOS 17/18+ CoreDevice tunnel IP, strictly scoped to self.udid when set."""
         try:
-            import json, subprocess, sys
-            pm3 = ".venv/bin/pymobiledevice3"
+            if self.udid and self.udid != "default":
+                return self._discovery.find_tunnel_url_for_udid(self.udid)
+
+            import json, subprocess
+            pm3 = self._discovery.pm3_bin
             res = subprocess.run(
                 [pm3, "remote", "browse"],
                 capture_output=True,
@@ -61,9 +72,9 @@ class DeviceManager:
                 timeout=4,
             )
             if res.returncode == 0 and res.stdout.strip():
-                devices = json.loads(res.stdout)
+                devices = parse_remote_browse_devices(json.loads(res.stdout))
                 for dev in devices:
-                    tunnel_ip = dev.get("tunnelDeviceAddress")
+                    tunnel_ip = dev.get("tunnel_ip")
                     if tunnel_ip:
                         candidate_url = f"http://[{tunnel_ip}]:8100"
                         test_client = WDAClient(base_url=candidate_url, timeout=2.0)
@@ -73,11 +84,15 @@ class DeviceManager:
             logger.debug(f"Tunnel auto-discovery error: {e}")
         return None
 
-    def check_connection(self) -> Dict[str, Any]:
+    def check_connection(self, force: bool = False) -> Dict[str, Any]:
         """
         Tests connection to WDA and fetches device information.
-        Returns connection status dictionary.
+        Caches result for 5s when force=False to avoid saturating WDA during dashboard polling.
         """
+        now = time.time()
+        if not force and self._conn_cache is not None and (now - self._conn_cache_ts) < 5.0:
+            return self._conn_cache
+
         usb_devices = self.list_usb_devices()
         is_wda_alive = self.client.is_alive()
 
@@ -108,35 +123,43 @@ class DeviceManager:
             except Exception as e:
                 logger.warning(f"Error fetching WDA status details: {e}")
 
+        self._conn_cache = status_info
+        self._conn_cache_ts = now
         return status_info
 
-    def get_screen(self, max_width: int = 400) -> Optional[Image.Image]:
+    def get_screen(self, max_width: int = 400, force_fresh: bool = False) -> Optional[Image.Image]:
         """
         Captures latest screen frame, with optional thumbnail scaling for the web dashboard.
-        Caches frames briefly to prevent WDA saturation.
+        Caches frames briefly and avoids queueing concurrent dashboard grabs behind active actions.
         """
         now = time.time()
-        # Cap capture rate to avoid overloading USB bandwidth and iOS display server
-        if self._last_screenshot and (now - self._last_screenshot_ts) < 1.0:
-            return self._last_screenshot
+        if not force_fresh:
+            if self._last_screenshot and (now - self._last_screenshot_ts) < 1.0:
+                return self._last_screenshot
+            if self._screenshot_lock.locked() and self._last_screenshot is not None:
+                return self._last_screenshot
 
-        try:
-            img = self.client.screenshot()
-            self._last_screenshot = img
-            self._last_screenshot_ts = now
-            return img
-        except Exception as e:
-            # Try discovering direct CoreDevice tunnel if localhost failed
-            tunnel_url = self.discover_tunnel_url()
-            if tunnel_url and tunnel_url != self.wda_url:
-                try:
-                    self.wda_url = tunnel_url
-                    self.client = WDAClient(base_url=tunnel_url)
-                    img = self.client.screenshot()
-                    self._last_screenshot = img
-                    self._last_screenshot_ts = now
-                    return img
-                except Exception:
-                    pass
-            logger.debug(f"Screenshot capture failed: {e}")
-            return self._last_screenshot
+        with self._screenshot_lock:
+            now = time.time()
+            if not force_fresh and self._last_screenshot and (now - self._last_screenshot_ts) < 1.0:
+                return self._last_screenshot
+            try:
+                img = self.client.screenshot()
+                self._last_screenshot = img
+                self._last_screenshot_ts = time.time()
+                return img
+            except Exception as e:
+                # Try discovering direct CoreDevice tunnel if localhost failed
+                tunnel_url = self.discover_tunnel_url()
+                if tunnel_url and tunnel_url != self.wda_url:
+                    try:
+                        self.wda_url = tunnel_url
+                        self.client = WDAClient(base_url=tunnel_url)
+                        img = self.client.screenshot()
+                        self._last_screenshot = img
+                        self._last_screenshot_ts = time.time()
+                        return img
+                    except Exception:
+                        pass
+                logger.debug(f"Screenshot capture failed: {e}")
+                return self._last_screenshot

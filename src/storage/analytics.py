@@ -2,7 +2,7 @@ import json
 import logging
 from collections import Counter
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from .session_db import SessionDatabase
 
 logger = logging.getLogger(__name__)
@@ -17,15 +17,48 @@ class AnalyticsEngine:
     def __init__(self, db: SessionDatabase):
         self.db = db
 
-    def get_summary_metrics(self) -> Dict[str, Any]:
+    @staticmethod
+    def _session_where(
+        device_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        extra_clauses: Optional[List[str]] = None,
+        extra_params: Optional[List[Any]] = None,
+    ) -> Tuple[str, List[Any]]:
+        clauses = list(extra_clauses or [])
+        params = list(extra_params or [])
+        if device_id:
+            clauses.append("device_id = ?")
+            params.append(device_id)
+        if account_id:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        if not clauses:
+            return "", params
+        return "WHERE " + " AND ".join(clauses), params
+
+    def get_summary_metrics(
+        self,
+        device_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
-        Calculates lifetime metrics and today's activity usage.
+        Calculates lifetime metrics and today's activity usage, optionally scoped by device/account.
         """
+        where_all, params_all = self._session_where(device_id=device_id, account_id=account_id)
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        where_today, params_today = self._session_where(
+            device_id=device_id,
+            account_id=account_id,
+            extra_clauses=["start_time LIKE ?"],
+            extra_params=[f"{today_str}%"],
+        )
+
         with self.db._get_connection() as conn:
             cursor = conn.cursor()
 
             # Lifetime aggregation
-            cursor.execute("""
+            cursor.execute(
+                f"""
                 SELECT
                     COUNT(*) as total_sessions,
                     COALESCE(SUM(duration_seconds), 0) as total_duration_seconds,
@@ -38,13 +71,15 @@ class AnalyticsEngine:
                     COALESCE(SUM(lives_skipped), 0) as total_lives_skipped,
                     COALESCE(SUM(niche_matched_count), 0) as total_niche_matched
                 FROM sessions
-            """)
+                {where_all}
+                """,
+                params_all,
+            )
             lifetime_row = dict(cursor.fetchone())
 
             # Today's activity
-            today_str = datetime.now().strftime("%Y-%m-%d")
             cursor.execute(
-                """
+                f"""
                 SELECT
                     COUNT(*) as today_sessions,
                     COALESCE(SUM(duration_seconds), 0) as today_duration_seconds,
@@ -53,19 +88,31 @@ class AnalyticsEngine:
                     COALESCE(SUM(favorites_count), 0) as today_favorites,
                     COALESCE(SUM(follows_count), 0) as today_follows
                 FROM sessions
-                WHERE start_time LIKE ?
+                {where_today}
                 """,
-                (f"{today_str}%",),
+                params_today,
             )
             today_row = dict(cursor.fetchone())
 
             # Dwell time comparison (niche vs non-niche)
-            cursor.execute("""
-                SELECT
-                    COALESCE(AVG(CASE WHEN is_niche = 1 THEN dwell_time_seconds END), 0.0) as avg_niche_dwell,
-                    COALESCE(AVG(CASE WHEN is_niche = 0 AND is_ad = 0 AND is_live = 0 THEN dwell_time_seconds END), 0.0) as avg_generic_dwell
-                FROM video_interactions
-            """)
+            if where_all:
+                cursor.execute(
+                    f"""
+                    SELECT
+                        COALESCE(AVG(CASE WHEN is_niche = 1 THEN dwell_time_seconds END), 0.0) as avg_niche_dwell,
+                        COALESCE(AVG(CASE WHEN is_niche = 0 AND is_ad = 0 AND is_live = 0 THEN dwell_time_seconds END), 0.0) as avg_generic_dwell
+                    FROM video_interactions
+                    WHERE session_id IN (SELECT session_id FROM sessions {where_all})
+                    """,
+                    params_all,
+                )
+            else:
+                cursor.execute("""
+                    SELECT
+                        COALESCE(AVG(CASE WHEN is_niche = 1 THEN dwell_time_seconds END), 0.0) as avg_niche_dwell,
+                        COALESCE(AVG(CASE WHEN is_niche = 0 AND is_ad = 0 AND is_live = 0 THEN dwell_time_seconds END), 0.0) as avg_generic_dwell
+                    FROM video_interactions
+                """)
             dwell_row = dict(cursor.fetchone())
 
         total_videos = lifetime_row["total_videos_watched"]
@@ -74,7 +121,7 @@ class AnalyticsEngine:
         follow_rate = round((lifetime_row["total_follows"] / max(total_videos, 1)) * 100, 2)
         niche_rate = round((lifetime_row["total_niche_matched"] / max(total_videos, 1)) * 100, 2)
 
-        health_score_data = self.calculate_warming_health_score()
+        health_score_data = self.calculate_warming_health_score(device_id=device_id, account_id=account_id)
 
         return {
             "lifetime": {
@@ -90,7 +137,11 @@ class AnalyticsEngine:
             "warming_health_score": health_score_data,
         }
 
-    def calculate_warming_health_score(self) -> Dict[str, Any]:
+    def calculate_warming_health_score(
+        self,
+        device_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Computes the weighted 4-factor Account Warming Health Score (0 - 100):
         1. Niche Alignment (40%): Rolling niche match % over recent sessions.
@@ -98,42 +149,57 @@ class AnalyticsEngine:
         3. Dwell Differentiation (20%): Niche dwell vs generic dwell ratio (target 1.8x - 3.0x).
         4. Session Stability (15%): Completed clean sessions vs halted/crashed over last 7 days.
         """
+        where_all, params_all = self._session_where(device_id=device_id, account_id=account_id)
+        seven_days_ago = (datetime.now() - timedelta(days=7)).isoformat()
+        where_7d, params_7d = self._session_where(
+            device_id=device_id,
+            account_id=account_id,
+            extra_clauses=["start_time >= ?"],
+            extra_params=[seven_days_ago],
+        )
+
         with self.db._get_connection() as conn:
             cursor = conn.cursor()
 
             # 1. Recent sessions (last 10) for Niche Alignment & Engagement
-            cursor.execute("""
+            cursor.execute(
+                f"""
                 SELECT videos_watched, likes_count, niche_matched_count, state
                 FROM sessions
+                {where_all}
                 ORDER BY start_time DESC
                 LIMIT 10
-            """)
+                """,
+                params_all,
+            )
             recent_sessions = cursor.fetchall()
 
             # 2. Dwell times
-            cursor.execute("""
+            cursor.execute(
+                f"""
                 SELECT
                     COALESCE(AVG(CASE WHEN is_niche = 1 THEN dwell_time_seconds END), 0.0) as niche_dwell,
                     COALESCE(AVG(CASE WHEN is_niche = 0 AND is_ad = 0 AND is_live = 0 THEN dwell_time_seconds END), 0.0) as generic_dwell
                 FROM video_interactions
                 WHERE session_id IN (
-                    SELECT session_id FROM sessions ORDER BY start_time DESC LIMIT 10
+                    SELECT session_id FROM sessions {where_all} ORDER BY start_time DESC LIMIT 10
                 )
-            """)
+                """,
+                params_all,
+            )
             dwell_data = dict(cursor.fetchone())
 
             # 3. 7-day stability
-            seven_days_ago = (datetime.now() - timedelta(days=7)).isoformat()
             cursor.execute(
-                """
+                f"""
                 SELECT
                     COUNT(*) as total_count,
                     COALESCE(SUM(CASE WHEN state IN ('COMPLETED', 'STOPPED') THEN 1 ELSE 0 END), 0) as clean_count,
                     COALESCE(SUM(CASE WHEN state = 'CAPTCHA_HALTED' THEN 1 ELSE 0 END), 0) as captcha_count
                 FROM sessions
-                WHERE start_time >= ?
+                {where_7d}
                 """,
-                (seven_days_ago,),
+                params_7d,
             )
             stability_data = dict(cursor.fetchone())
 
@@ -244,19 +310,27 @@ class AnalyticsEngine:
             },
         }
 
-    def get_trends(self, limit: int = 20) -> Dict[str, Any]:
+    def get_trends(
+        self,
+        limit: int = 20,
+        device_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Returns time series progression of sessions (niche match rate, like rate, duration)
         and frequency of top 10 discovered keywords.
         """
+        where_all, params_all = self._session_where(device_id=device_id, account_id=account_id)
         with self.db._get_connection() as conn:
             cursor = conn.cursor()
 
             # Timeline of recent sessions
             cursor.execute(
-                """
+                f"""
                 SELECT
                     session_id,
+                    device_id,
+                    account_id,
                     start_time,
                     duration_seconds,
                     videos_watched,
@@ -267,21 +341,34 @@ class AnalyticsEngine:
                     niche_match_rate,
                     state
                 FROM sessions
+                {where_all}
                 ORDER BY start_time DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (*params_all, limit),
             )
             sessions = [dict(r) for r in cursor.fetchall()]
             sessions.reverse()  # Chronological order for plotting
 
             # Keywords frequency from video_interactions
-            cursor.execute("""
-                SELECT matched_keywords FROM video_interactions
-                WHERE is_niche = 1 AND matched_keywords != '[]'
-                ORDER BY id DESC
-                LIMIT 500
-            """)
+            if where_all:
+                cursor.execute(
+                    f"""
+                    SELECT matched_keywords FROM video_interactions
+                    WHERE is_niche = 1 AND matched_keywords != '[]'
+                      AND session_id IN (SELECT session_id FROM sessions {where_all})
+                    ORDER BY id DESC
+                    LIMIT 500
+                    """,
+                    params_all,
+                )
+            else:
+                cursor.execute("""
+                    SELECT matched_keywords FROM video_interactions
+                    WHERE is_niche = 1 AND matched_keywords != '[]'
+                    ORDER BY id DESC
+                    LIMIT 500
+                """)
             rows = cursor.fetchall()
 
         keyword_counter = Counter()

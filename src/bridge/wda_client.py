@@ -26,6 +26,7 @@ class WDAClient:
         self.timeout = timeout
         self.session_id: Optional[str] = None
         self._window_size: Optional[Tuple[int, int]] = None
+        self._settings_applied: bool = False
         
         # Persistent HTTP connection pool to avoid opening/closing sockets constantly through usbmux
         self.http = requests.Session()
@@ -38,9 +39,9 @@ class WDAClient:
         return f"{self.base_url}/{endpoint.lstrip('/')}"
 
     def is_alive(self) -> bool:
-        """Checks if WDA server is responding on the given endpoint."""
+        """Checks if WDA server is responding on the given endpoint without retry backoff."""
         try:
-            resp = self.http.get(self._url("/status"), timeout=2.5)
+            resp = requests.get(self._url("/status"), timeout=1.2)
             return resp.status_code == 200
         except Exception:
             return False
@@ -106,7 +107,7 @@ class WDAClient:
         return self.session_id
 
     def _apply_session_settings(self):
-        """Disables quiescence and routes touches through SpringBoard to avoid TikTok process hooks."""
+        """Disables quiescence, enables fast compressed screenshots, and routes touches through SpringBoard."""
         if not self.session_id:
             return
         try:
@@ -117,9 +118,16 @@ class WDAClient:
                     "animationCoolOffTimeout": 0,
                     "accessibilityDeadline": 0,
                     "snapshotMaxDepth": 1,
+                    "screenshotQuality": 2,
                 }
             }
-            self.http.post(self._url(f"/session/{self.session_id}/appium/settings"), json=settings_payload, timeout=2.0)
+            resp = self.http.post(
+                self._url(f"/session/{self.session_id}/appium/settings"),
+                json=settings_payload,
+                timeout=2.0,
+            )
+            if resp.status_code == 200:
+                self._settings_applied = True
         except Exception:
             pass
 
@@ -298,6 +306,15 @@ class WDAClient:
 
     def screenshot(self) -> Image.Image:
         """Captures a screenshot of the iPhone screen and returns a PIL Image."""
+        if not self._settings_applied:
+            try:
+                if self.session_id:
+                    self._apply_session_settings()
+                else:
+                    self.ensure_session()
+            except Exception:
+                pass
+            self._settings_applied = True
         resp = self.http.get(self._url("/screenshot"), timeout=self.timeout)
         if resp.status_code != 200:
             raise WDAClientError(f"Failed to capture screenshot: {resp.status_code} {resp.text}")

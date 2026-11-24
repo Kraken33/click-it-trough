@@ -1,11 +1,48 @@
+from difflib import SequenceMatcher
 import logging
 import random
+import re
 import time
 from typing import Any, Callable, List, Optional, Tuple
 from ..bridge.wda_client import WDAClient
 from ..physics.gesture import BiometricGestureEngine
 
 logger = logging.getLogger(__name__)
+
+
+def _fresh_screen(device_manager: Any):
+    """Fetches a fresh device screenshot, bypassing the 1.0s mirror cache when supported."""
+    try:
+        return device_manager.get_screen(force_fresh=True)
+    except TypeError:
+        return device_manager.get_screen()
+
+
+def _matches_query_in_text(term: str, ocr_text: str) -> bool:
+    """
+    Verifies whether typed search query appears in OCR text, supporting Unicode/Cyrillic
+    tokens and minor OCR/keyboard autocorrect character deviations.
+    """
+    term_clean = (term or "").lower().strip()
+    text_lower = (ocr_text or "").lower()
+    if not term_clean or not text_lower:
+        return False
+
+    if term_clean in text_lower:
+        return True
+
+    tokens = [t for t in re.findall(r"[^\W_]+", term_clean, flags=re.UNICODE) if len(t) >= 3]
+    if any(token in text_lower for token in tokens):
+        return True
+
+    words = re.findall(r"[^\W_]+", text_lower, flags=re.UNICODE)
+    for token in tokens:
+        if len(token) < 4:
+            continue
+        for word in words:
+            if SequenceMatcher(None, token, word).ratio() >= 0.78:
+                return True
+    return False
 
 
 class NicheTrainer:
@@ -26,13 +63,12 @@ class NicheTrainer:
         if not text:
             return 0.0, []
 
-        import re
         lowered = text.lower()
-        normalized = re.sub(r"[^a-z0-9]", "", lowered)
+        normalized = re.sub(r"[\W_]+", "", lowered, flags=re.UNICODE)
 
         matched = []
         for kw in self.target_keywords:
-            clean_kw = re.sub(r"[^a-z0-9]", "", kw)
+            clean_kw = re.sub(r"[\W_]+", "", kw, flags=re.UNICODE)
             if kw in lowered or (clean_kw and clean_kw in normalized):
                 if kw not in matched:
                     matched.append(kw)
@@ -103,11 +139,12 @@ class NicheTrainer:
             # ---------------------------------------------------------
             # Step 0: Initial App Readiness & FYP State Verification
             # ---------------------------------------------------------
+            current_feed_screen = None
             if device_manager and detector:
                 screen = device_manager.get_screen()
                 if not screen:
-                    time.sleep(1.0)
-                    screen = device_manager.get_screen()
+                    time.sleep(0.6)
+                    screen = _fresh_screen(device_manager)
 
                 if not screen:
                     notify("Device screen not accessible. Aborting search seeding.")
@@ -122,27 +159,30 @@ class NicheTrainer:
                         if not recovered:
                             notify(f"Could not reach TikTok FYP feed from '{r_st}'. Aborting search seeding.")
                             return False
+                        screen = _fresh_screen(device_manager)
                     else:
                         notify("TikTok not active and no recovery function provided. Aborting.")
                         return False
 
-                # Ensure clean FYP before initiating search
-                curr_screen = device_manager.get_screen()
-                if curr_screen:
-                    st, _ = detector.detect_screen_state(curr_screen)
-                    if st != "feed" and not detector.is_feed_navigation_visible(curr_screen):
+                # Ensure clean FYP before initiating search (reuses screen + cached OCR)
+                if screen:
+                    st, _ = detector.detect_screen_state(screen)
+                    if st != "feed" and not detector.is_feed_navigation_visible(screen):
                         notify(f"Pre-seeding guard: Current screen '{st}' is not FYP feed. Recovering...")
                         if recover_to_feed_fn:
                             recovered, _ = recover_to_feed_fn()
                             if not recovered:
                                 notify("Failed to recover to clean FYP feed. Aborting search seeding.")
                                 return False
+                            screen = _fresh_screen(device_manager)
+                current_feed_screen = screen
 
             # ---------------------------------------------------------
             # Step 1: Open Search (Up to 3 retries with OCR verification)
             # ---------------------------------------------------------
             notify(f"Opening TikTok Search for '{term}'...")
             search_opened = False
+            search_page_screen = None
 
             for attempt in range(1, 4):
                 if should_stop():
@@ -150,7 +190,7 @@ class NicheTrainer:
                     return False
 
                 if device_manager and detector:
-                    screen = device_manager.get_screen()
+                    screen = current_feed_screen if (attempt == 1 and current_feed_screen is not None) else _fresh_screen(device_manager)
                     search_coord = detector.find_button_coordinate(
                         screen, r"search|пошук|поиск", region=(0.75, 0.03, 1.0, 0.15)
                     ) if screen else None
@@ -165,23 +205,29 @@ class NicheTrainer:
 
                     client.tap(s_x, s_y)
 
-                    # Poll up to 3.0s for search screen transition
-                    t_end = time.time() + 3.0
+                    # Poll up to 2.8s for search screen transition
+                    t_end = time.time() + 2.8
                     while time.time() < t_end:
                         if should_stop():
                             return False
-                        time.sleep(0.5)
-                        post_screen = device_manager.get_screen()
+                        time.sleep(0.35)
+                        post_screen = _fresh_screen(device_manager)
                         if not post_screen:
                             continue
                         is_srch, markers = detector.is_search_page_open(post_screen)
+                        if is_srch:
+                            notify(f"Search screen verified open via OCR [{', '.join(markers[:2]) if markers else 'search_active'}] ✅")
+                            search_opened = True
+                            search_page_screen = post_screen
+                            break
                         st, _ = detector.detect_screen_state(post_screen)
                         cancel_coord = detector.find_button_coordinate(
                             post_screen, r"cancel|отмена|відміна|abbrechen", region=(0.60, 0.02, 1.0, 0.15)
                         )
-                        if is_srch or st == "search" or cancel_coord:
-                            notify(f"Search screen verified open via OCR [{', '.join(markers[:2]) if markers else 'search_active'}] ✅")
+                        if st == "search" or cancel_coord:
+                            notify("Search screen verified open via OCR [search_active] ✅")
                             search_opened = True
+                            search_page_screen = post_screen
                             break
 
                     if search_opened:
@@ -191,7 +237,7 @@ class NicheTrainer:
                     s_x = w * random.uniform(0.92, 0.94)
                     s_y = h * random.uniform(0.073, 0.081)
                     client.tap(s_x, s_y)
-                    time.sleep(random.uniform(1.5, 2.0))
+                    time.sleep(random.uniform(1.2, 1.6))
                     search_opened = True
                     break
 
@@ -205,6 +251,7 @@ class NicheTrainer:
             # Step 2: Focus & Type Search Query (Up to 3 retries)
             # ---------------------------------------------------------
             query_verified = False
+            confirmed_search_screen = None
 
             for attempt in range(1, 4):
                 if should_stop():
@@ -213,7 +260,7 @@ class NicheTrainer:
 
                 notify(f"Typing query: '{term}' (attempt {attempt}/3)...")
                 if device_manager and detector:
-                    screen = device_manager.get_screen()
+                    screen = search_page_screen if (attempt == 1 and search_page_screen is not None) else _fresh_screen(device_manager)
                     # Focus inside search input field
                     input_coord = detector.find_button_coordinate(
                         screen, r"search|пошук|поиск", region=(0.12, 0.04, 0.82, 0.14)
@@ -223,28 +270,33 @@ class NicheTrainer:
                         client.tap(input_coord[0] * w, input_coord[1] * h)
                     else:
                         client.tap(w * 0.40, h * 0.078)
-                    time.sleep(0.4)
+                    time.sleep(0.25)
 
                     client.send_keys(term)
-                    time.sleep(1.0)
+                    time.sleep(0.6)
 
-                    # OCR verification of query text in search header region
-                    post_screen = device_manager.get_screen()
+                    # OCR verification of query text in search header / full screen
+                    post_screen = _fresh_screen(device_manager)
                     if post_screen:
-                        full_text = detector.ocr.extract_text(post_screen).lower()
-                        term_clean = term.lower().strip()
-                        tokens = [t for t in term_clean.split() if len(t) >= 3]
-                        if term_clean in full_text or any(token in full_text for token in tokens):
+                        header_text = ""
+                        if hasattr(detector.ocr, "extract_header_text"):
+                            header_raw = detector.ocr.extract_header_text(post_screen)
+                            if isinstance(header_raw, str):
+                                header_text = header_raw
+                        full_text = detector.ocr.extract_text(post_screen)
+                        combined_text = f"{header_text} {full_text}".strip()
+                        if _matches_query_in_text(term, combined_text):
                             notify(f"Query '{term}' confirmed in search bar via OCR ✅")
                             query_verified = True
+                            confirmed_search_screen = post_screen
                             break
                         else:
                             notify(f"Query '{term}' not detected in search bar. Clearing and retrying...")
                             client.send_keys("\b" * (len(term) + 3))
-                            time.sleep(0.4)
+                            time.sleep(0.3)
                 else:
                     client.send_keys(term)
-                    time.sleep(random.uniform(0.8, 1.2))
+                    time.sleep(random.uniform(0.6, 0.9))
                     query_verified = True
                     break
 
@@ -266,7 +318,7 @@ class NicheTrainer:
 
                 notify(f"Executing search for '{term}' (attempt {attempt}/3)...")
                 if device_manager and detector:
-                    screen = device_manager.get_screen()
+                    screen = confirmed_search_screen if (attempt == 1 and confirmed_search_screen is not None) else _fresh_screen(device_manager)
                     search_btn_coord = detector.find_button_coordinate(
                         screen, r"search|пошук|поиск", region=(0.78, 0.04, 0.98, 0.14)
                     ) if screen else None
@@ -279,13 +331,13 @@ class NicheTrainer:
 
                     client.tap(sb_x, sb_y)
 
-                    # Poll up to 4.0s for search results page
-                    t_end = time.time() + 4.0
+                    # Poll up to 3.5s for search results page
+                    t_end = time.time() + 3.5
                     while time.time() < t_end:
                         if should_stop():
                             return False
-                        time.sleep(0.6)
-                        post_screen = device_manager.get_screen()
+                        time.sleep(0.4)
+                        post_screen = _fresh_screen(device_manager)
                         if not post_screen:
                             continue
                         is_results, markers = detector.is_search_results_open(post_screen)
@@ -301,7 +353,7 @@ class NicheTrainer:
                     sb_x = w * random.uniform(0.90, 0.93)
                     sb_y = h * random.uniform(0.078, 0.086)
                     client.tap(sb_x, sb_y)
-                    time.sleep(random.uniform(2.5, 3.5))
+                    time.sleep(random.uniform(2.0, 2.8))
                     results_verified = True
                     break
 
@@ -327,27 +379,31 @@ class NicheTrainer:
                     tile_y = h * random.uniform(0.28, 0.35)
                     client.tap(tile_x, tile_y)
 
-                    time.sleep(1.8)
-                    post_screen = device_manager.get_screen()
+                    time.sleep(1.2)
+                    post_screen = _fresh_screen(device_manager)
                     if post_screen:
                         is_video, v_markers = detector.is_search_video_open(post_screen)
-                        # Visual motion check to ensure video is actually playing
-                        time.sleep(0.5)
-                        motion_frame = device_manager.get_screen()
-                        diff, changed = (0.0, False)
-                        if motion_frame:
-                            diff, changed = detector.did_video_change(post_screen, motion_frame, min_diff=1.8)
-
-                        if is_video or changed:
-                            detail = f"markers: {v_markers}" if is_video else f"motion diff: {_diff_str(diff)}"
-                            notify(f"Top video confirmed open & playing ({detail}) ✅")
+                        if is_video:
+                            notify(f"Top video confirmed open & playing (markers: {v_markers}) ✅")
                             video_opened = True
                             break
+
+                        # Visual motion fallback check (pure pixel diff, no extra OCR)
+                        time.sleep(0.4)
+                        motion_frame = _fresh_screen(device_manager)
+                        if motion_frame:
+                            diff, changed = detector.compute_visual_difference(
+                                post_screen, motion_frame, min_diff=0.05
+                            )
+                            if changed:
+                                notify(f"Top video confirmed open & playing (motion diff: {_diff_str(diff)}) ✅")
+                                video_opened = True
+                                break
 
                     notify(f"Top video did not confirm open on attempt {attempt}. Retrying tap...")
                 else:
                     client.tap(w * random.uniform(0.22, 0.30), h * random.uniform(0.28, 0.35))
-                    time.sleep(random.uniform(2.0, 2.8))
+                    time.sleep(random.uniform(1.8, 2.4))
                     video_opened = True
                     break
 
@@ -407,10 +463,10 @@ class NicheTrainer:
                     gesture.swipe_next_video()
                     time.sleep(random.uniform(1.2, 1.8))
                     if device_manager and detector and before_swipe:
-                        after_swipe = device_manager.get_screen()
+                        after_swipe = _fresh_screen(device_manager)
                         if after_swipe:
-                            diff, _ = detector.did_video_change(before_swipe, after_swipe)
-                            notify(f"Advanced to next video (frame visual diff: {_diff_str(diff)}) ✅")
+                            changed, detail = detector.did_video_change(before_swipe, after_swipe)
+                            notify(f"Advanced to next video ({detail}) ✅" if changed else f"Swipe status: {detail}")
 
             # ---------------------------------------------------------
             # Step 6: Step-by-Step Verified Back Navigation to FYP

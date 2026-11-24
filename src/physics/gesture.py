@@ -320,6 +320,12 @@ class BiometricGestureEngine:
             target_y = h * random.uniform(0.255, 0.275)
         return self.client.tap(target_x, target_y, dwell_ms=random.randint(50, 85))
 
+    def tap_at(self, x: float, y: float, dwell_ms: Optional[int] = None) -> bool:
+        """Taps arbitrary screen coordinates (x, y) with natural slight jitter."""
+        jitter_x = x + random.uniform(-2.0, 2.0)
+        jitter_y = y + random.uniform(-2.0, 2.0)
+        return self.client.tap(jitter_x, jitter_y, dwell_ms=dwell_ms or random.randint(45, 75))
+
     def tap_profile_back(self) -> bool:
         """Taps the top-left back chevron button on profile or video player to return to previous screen."""
         w, h = self.screen_width, self.screen_height

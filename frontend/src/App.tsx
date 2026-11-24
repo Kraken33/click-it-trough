@@ -31,103 +31,23 @@ import {
   ChevronUp,
   Trash2,
   FileText,
+  Copy,
+  Check,
+  Key,
 } from 'lucide-react';
-
-interface AnalyticsSummary {
-  lifetime: {
-    total_sessions: number;
-    total_duration_seconds: number;
-    total_videos_watched: number;
-    total_likes: number;
-    total_favorites: number;
-    total_comments: number;
-    total_follows: number;
-    total_ads_skipped: number;
-    total_lives_skipped: number;
-    total_niche_matched: number;
-    like_rate_percent: number;
-    favorite_rate_percent: number;
-    follow_rate_percent: number;
-    niche_match_rate_percent: number;
-    avg_niche_dwell_seconds: number;
-    avg_generic_dwell_seconds: number;
-  };
-  today: {
-    today_sessions: number;
-    today_duration_seconds: number;
-    today_videos_watched: number;
-    today_likes: number;
-    today_favorites: number;
-    today_follows: number;
-  };
-  warming_health_score: {
-    score: number;
-    rating: string;
-    factors: {
-      niche_alignment: { score: number; weight: number; value_percent?: number; details: string };
-      engagement_balance: { score: number; weight: number; value_percent?: number; details: string };
-      dwell_differentiation: { score: number; weight: number; ratio?: number; details: string };
-      session_stability: { score: number; weight: number; clean_rate_percent?: number; details: string };
-    };
-  };
-}
-
-interface AnalyticsTrends {
-  session_progression: Array<{
-    session_id: string;
-    start_time: string;
-    duration_seconds: number;
-    videos_watched: number;
-    likes_count: number;
-    favorites_count: number;
-    follows_count: number;
-    niche_matched_count: number;
-    niche_match_rate: number;
-    state: string;
-  }>;
-  top_keywords: Array<{
-    keyword: string;
-    count: number;
-  }>;
-}
-
-interface VideoInteraction {
-  id: number;
-  session_id: string;
-  timestamp: string;
-  caption: string;
-  matched_keywords: string[];
-  is_niche: boolean;
-  is_ad: boolean;
-  is_live: boolean;
-  dwell_time_seconds: number;
-  action_liked: boolean;
-  action_favorited: boolean;
-  action_comment_viewed: boolean;
-  action_followed: boolean;
-  action_skipped_early: boolean;
-}
-
-interface SavedSession {
-  session_id: string;
-  start_time: string;
-  end_time?: string;
-  duration_seconds: number;
-  state: string;
-  videos_watched: number;
-  likes_count: number;
-  favorites_count: number;
-  comments_viewed: number;
-  follows_count: number;
-  session_follow_target: number;
-  ads_skipped: number;
-  lives_skipped: number;
-  niche_matched_count: number;
-  niche_match_rate: number;
-  target_keywords: string[];
-  exit_reason: string;
-  videos?: VideoInteraction[];
-}
+import type {
+  AccountProfile,
+  AnalyticsSummary,
+  AnalyticsTrends,
+  DeviceRecord,
+  DeviceStatus,
+  NicheSuggestions,
+  SavedSession,
+  SessionStats,
+} from './types';
+import { FleetBar } from './components/FleetBar';
+import { FleetOverview } from './components/FleetOverview';
+import { AccountManager } from './components/AccountManager';
 
 function formatDuration(totalSeconds: number): string {
   if (!totalSeconds || totalSeconds <= 0) return '0s';
@@ -137,34 +57,6 @@ function formatDuration(totalSeconds: number): string {
   if (hours > 0) return `${hours}h ${minutes}m`;
   if (minutes > 0) return `${minutes}m ${seconds}s`;
   return `${seconds}s`;
-}
-
-interface SessionStats {
-  session_id: string;
-  start_time: string;
-  duration_seconds: number;
-  videos_watched: number;
-  likes_count: number;
-  favorites_count: number;
-  comments_viewed: number;
-  follows_count: number;
-  session_follow_target: number;
-  ads_skipped: number;
-  lives_skipped: number;
-  niche_matched_count: number;
-  current_action: string;
-  current_dwell_remaining: number;
-  current_caption: string;
-  current_matched_keywords: string[];
-  state: 'IDLE' | 'RUNNING' | 'PAUSED' | 'CAPTCHA_HALTED' | 'STOPPED';
-}
-
-interface DeviceStatus {
-  connected: boolean;
-  wda_alive: boolean;
-  usb_devices_count: number;
-  usb_devices: Array<{ serial: string; udid: string }>;
-  screen_size: { width: number; height: number } | null;
 }
 
 function RangeField({
@@ -344,15 +236,143 @@ export default function App() {
   const [isTestingSwipe, setIsTestingSwipe] = useState(false);
   const [isRecoveringFeed, setIsRecoveringFeed] = useState(false);
 
-  const wsRef = useRef<WebSocket | null>(null);
+  // AI Niche Expansion States
+  const [aiScope, setAiScope] = useState<'last_1' | 'last_5' | 'last_10' | 'all'>('last_5');
+  const [aiOpenAiKey, setAiOpenAiKey] = useState<string>(() => localStorage.getItem('click_it_openai_key') || '');
+  const [aiModel, setAiModel] = useState<string>('gpt-4o-mini');
+  const [isGeneratingAi, setIsGeneratingAi] = useState(false);
+  const [isExportingPrompt, setIsExportingPrompt] = useState(false);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiSuggestionsModalOpen, setAiSuggestionsModalOpen] = useState(false);
+  const [aiSuggestions, setAiSuggestions] = useState<NicheSuggestions | null>(null);
+  const [selectedSeeds, setSelectedSeeds] = useState<Record<string, boolean>>({});
+  const [selectedKeywords, setSelectedKeywords] = useState<Record<string, boolean>>({});
+  const [isApplyingTags, setIsApplyingTags] = useState(false);
+  const [applySuccessMsg, setApplySuccessMsg] = useState<string | null>(null);
+  const [showAiKeyInput, setShowAiKeyInput] = useState(false);
 
-  // Fetch initial status and config
+  // Fleet & Multi-Account States
+  const [devices, setDevices] = useState<DeviceRecord[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [selectedAccountId, setSelectedAccountId] = useState<string>('');
+  const [viewMode, setViewMode] = useState<'device' | 'fleet'>('device');
+  const [analyticsScope, setAnalyticsScope] = useState<'account' | 'device' | 'fleet'>('account');
+  const [deviceScreens, setDeviceScreens] = useState<Record<string, string>>({});
+  const [isDiscovering, setIsDiscovering] = useState(false);
+  const [isFleetBusy, setIsFleetBusy] = useState(false);
+  const [wdaLaunching, setWdaLaunching] = useState<Record<string, boolean>>({});
+  const [switchingAccountId, setSwitchingAccountId] = useState<string | null>(null);
+  const [switchFeedback, setSwitchFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const selectedDevice = devices.find((d) => d.device_id === selectedDeviceId) || devices[0] || null;
+  const selectedDeviceIdRef = useRef<string>('');
+  selectedDeviceIdRef.current = selectedDevice?.device_id || selectedDeviceId || 'default';
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const autoDiscoveredRef = useRef(false);
+
+  const deviceActionUrl = (actionPath: string, overrideDeviceId?: string) => {
+    const did = overrideDeviceId || selectedDeviceIdRef.current;
+    return did && did !== ''
+      ? `/api/devices/${encodeURIComponent(did)}/actions/${actionPath}`
+      : `/api/actions/${actionPath}`;
+  };
+
+  const getScopeQuery = () => {
+    const params = new URLSearchParams();
+    if (analyticsScope === 'account' && selectedAccountId) {
+      params.set('account_id', selectedAccountId);
+    } else if (analyticsScope === 'device' && selectedDeviceId) {
+      params.set('device_id', selectedDeviceId);
+    }
+    return params.toString();
+  };
+
+  const applyDevicesList = (list: DeviceRecord[]) => {
+    setDevices(list);
+    if (list.length === 0) return;
+
+    const currentDev = list.find((d) => d.device_id === selectedDeviceIdRef.current) || list[0];
+    if (currentDev.device_id !== selectedDeviceId) {
+      setSelectedDeviceId(currentDev.device_id);
+    }
+    if (currentDev.session) {
+      setStats((prev) => ({ ...prev, ...currentDev.session }));
+    }
+    const validAcct = currentDev.accounts.find((a) => a.account_id === selectedAccountId);
+    if (!validAcct) {
+      const fallbackAcct =
+        currentDev.accounts.find((a) => a.account_id === currentDev.active_account_id) ||
+        currentDev.accounts[0];
+      if (fallbackAcct) {
+        setSelectedAccountId(fallbackAcct.account_id);
+      }
+    }
+  };
+
+  const fetchDevices = async () => {
+    try {
+      const res = await fetch('/api/devices');
+      if (res.ok) {
+        const data = await res.json();
+        const list: DeviceRecord[] = data.devices || [];
+        applyDevicesList(list);
+        // On first load, if only placeholder 'default' exists, auto-scan USB iPhones once
+        if (
+          !autoDiscoveredRef.current &&
+          list.length === 1 &&
+          list[0].device_id === 'default'
+        ) {
+          autoDiscoveredRef.current = true;
+          handleDiscoverDevices();
+        }
+      }
+    } catch (e) {
+      console.debug('Devices fetch error', e);
+    }
+  };
+
+  const handleDiscoverDevices = async () => {
+    try {
+      setIsDiscovering(true);
+      const res = await fetch('/api/devices/discover', { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        applyDevicesList(data.devices || []);
+      }
+    } catch (e) {
+      console.error('Device discovery error:', e);
+    } finally {
+      setIsDiscovering(false);
+    }
+  };
+
+  // Fetch initial fleet, status and config
   useEffect(() => {
+    fetchDevices();
     fetchStatus();
     fetchConfig();
-    const interval = setInterval(fetchStatus, 4000);
+    const interval = setInterval(() => {
+      fetchDevices();
+      fetchStatus();
+    }, 4000);
     return () => clearInterval(interval);
   }, []);
+
+  // Re-fetch config & screen when switching device or account
+  useEffect(() => {
+    if (selectedDeviceId) {
+      fetchStatus();
+      setScreenB64(deviceScreens[selectedDeviceId] || null);
+      fetchScreen(selectedDeviceId);
+    }
+  }, [selectedDeviceId]);
+
+  useEffect(() => {
+    fetchConfig();
+    setSwitchFeedback(null);
+  }, [selectedAccountId]);
 
   // WebSocket for real-time screen stream and telemetry
   useEffect(() => {
@@ -366,7 +386,51 @@ export default function App() {
       ws.onmessage = (event) => {
         try {
           const payload = JSON.parse(event.data);
-          if (payload.type === 'stats') {
+          if (payload.type === 'fleet_snapshot' && payload.devices) {
+            const snap = payload.devices as Record<string, any>;
+            setDevices((prev) =>
+              prev.map((d) =>
+                snap[d.device_id]
+                  ? {
+                      ...d,
+                      session: snap[d.device_id].stats || d.session,
+                      batch: snap[d.device_id].batch || d.batch,
+                      scheduler: snap[d.device_id].scheduler || d.scheduler,
+                    }
+                  : d
+              )
+            );
+            const activeSnap = snap[selectedDeviceIdRef.current];
+            if (activeSnap?.stats) {
+              setStats((prev) => ({ ...prev, ...activeSnap.stats }));
+            }
+          } else if (payload.type === 'device_stats' && payload.data) {
+            const did = payload.device_id;
+            setDevices((prev) =>
+              prev.map((d) => (d.device_id === did ? { ...d, session: { ...d.session, ...payload.data } } : d))
+            );
+            if (did === selectedDeviceIdRef.current) {
+              setStats((prev) => {
+                if (payload.data.current_action && payload.data.current_action !== prev.current_action) {
+                  setActivityLogs((logs) => [
+                    {
+                      time: new Date().toLocaleTimeString(),
+                      msg: payload.data.current_action,
+                      type: payload.data.current_action.includes('Like')
+                        ? 'like'
+                        : payload.data.current_action.includes('Ad')
+                        ? 'ad'
+                        : payload.data.current_action.includes('Niche')
+                        ? 'niche'
+                        : 'info',
+                    },
+                    ...logs.slice(0, 50),
+                  ]);
+                }
+                return { ...prev, ...payload.data };
+              });
+            }
+          } else if (payload.type === 'stats' && selectedDeviceIdRef.current === 'default') {
             setStats((prev) => {
               if (payload.data.current_action && payload.data.current_action !== prev.current_action) {
                 setActivityLogs((logs) => [
@@ -405,13 +469,19 @@ export default function App() {
     };
   }, []);
 
-  const fetchScreen = async () => {
+  const fetchScreen = async (overrideDeviceId?: string) => {
+    const did = overrideDeviceId || selectedDeviceIdRef.current;
     try {
       setIsFetchingScreen(true);
-      const res = await fetch('/api/actions/capture-screen', { method: 'POST' });
+      const res = await fetch(deviceActionUrl('capture-screen', did), { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
-        if (data.image) setScreenB64(data.image);
+        if (data.image) {
+          setDeviceScreens((prev) => ({ ...prev, [did]: data.image }));
+          if (did === selectedDeviceIdRef.current) {
+            setScreenB64(data.image);
+          }
+        }
       }
     } catch (e) {
       console.debug('Screen fetch error', e);
@@ -429,7 +499,7 @@ export default function App() {
       }
     }, 2500);
     return () => clearInterval(timer);
-  }, [autoMirror]);
+  }, [autoMirror, selectedDeviceId]);
 
   // Refresh screen immediately when video changes or action starts
   useEffect(() => {
@@ -440,7 +510,9 @@ export default function App() {
 
   const fetchStatus = async () => {
     try {
-      const res = await fetch('/api/status');
+      const did = selectedDeviceIdRef.current;
+      const url = did ? `/api/status?device_id=${encodeURIComponent(did)}` : '/api/status';
+      const res = await fetch(url);
       if (res.ok) {
         const data = await res.json();
         setDevice(data.device);
@@ -455,10 +527,13 @@ export default function App() {
 
   const fetchConfig = async () => {
     try {
-      const res = await fetch('/api/config');
+      const url = selectedAccountId
+        ? `/api/accounts/${encodeURIComponent(selectedAccountId)}/config`
+        : '/api/config';
+      const res = await fetch(url);
       if (res.ok) {
         const data = await res.json();
-        setConfig(data);
+        setConfig(selectedAccountId ? data.config : data);
       }
     } catch (e) {
       console.debug('Config fetch error', e);
@@ -468,10 +543,13 @@ export default function App() {
   const fetchAnalyticsData = async () => {
     setIsLoadingAnalytics(true);
     try {
+      const qs = getScopeQuery();
+      const suffix = qs ? `?${qs}` : '';
+      const sessSuffix = qs ? `?limit=50&${qs}` : '?limit=50';
       const [sumRes, trRes, sessRes] = await Promise.all([
-        fetch('/api/analytics/summary'),
-        fetch('/api/analytics/trends'),
-        fetch('/api/sessions?limit=50'),
+        fetch(`/api/analytics/summary${suffix}`),
+        fetch(`/api/analytics/trends${suffix}`),
+        fetch(`/api/sessions${sessSuffix}`),
       ]);
       if (sumRes.ok) {
         const sumData = await sumRes.json();
@@ -496,7 +574,7 @@ export default function App() {
     if (activeTab === 'analytics') {
       fetchAnalyticsData();
     }
-  }, [activeTab]);
+  }, [activeTab, analyticsScope, selectedDeviceId, selectedAccountId]);
 
   const handleToggleExpandSession = async (sessionId: string) => {
     if (expandedSessionId === sessionId) {
@@ -546,32 +624,153 @@ export default function App() {
     }
   };
 
-  const handleStart = async () => {
-    await fetch(`/api/actions/start?duration_minutes=${selectedDuration}`, { method: 'POST' });
+  const handleStart = async (overrideDeviceId?: string, overrideAccountId?: string) => {
+    const did = overrideDeviceId || selectedDeviceIdRef.current;
+    const aid = overrideAccountId || selectedAccountId;
+    const acctPart = aid ? `&account_id=${encodeURIComponent(aid)}` : '';
+    const res = await fetch(`${deviceActionUrl('start', did)}?duration_minutes=${selectedDuration}${acctPart}`, {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to start session' }));
+      alert(err.detail || 'Failed to start session');
+    }
     fetchStatus();
+    fetchDevices();
   };
 
-  const handlePause = async () => {
-    await fetch('/api/actions/pause', { method: 'POST' });
+  const handlePause = async (overrideDeviceId?: string) => {
+    await fetch(deviceActionUrl('pause', overrideDeviceId), { method: 'POST' });
     fetchStatus();
+    fetchDevices();
   };
 
-  const handleResume = async () => {
-    await fetch('/api/actions/resume', { method: 'POST' });
+  const handleResume = async (overrideDeviceId?: string) => {
+    await fetch(deviceActionUrl('resume', overrideDeviceId), { method: 'POST' });
     fetchStatus();
+    fetchDevices();
   };
 
-  const handleStop = async () => {
+  const handleStop = async (overrideDeviceId?: string) => {
     setIsSearching(false);
     setActiveSearchTerm(null);
-    await fetch('/api/actions/stop', { method: 'POST' });
+    await fetch(deviceActionUrl('stop', overrideDeviceId), { method: 'POST' });
     fetchStatus();
+    fetchDevices();
+  };
+
+  const handleStartAllDevices = async () => {
+    setIsFleetBusy(true);
+    try {
+      await fetch(`/api/fleet/start-all?duration_minutes=${selectedDuration}`, { method: 'POST' });
+      await fetchDevices();
+    } finally {
+      setIsFleetBusy(false);
+    }
+  };
+
+  const handleStopAllDevices = async () => {
+    setIsFleetBusy(true);
+    try {
+      await fetch('/api/fleet/stop-all', { method: 'POST' });
+      await fetchDevices();
+    } finally {
+      setIsFleetBusy(false);
+    }
+  };
+
+  const handleSwitchAccountOnDevice = async (deviceId: string, accountId: string) => {
+    setSwitchingAccountId(accountId);
+    setSwitchFeedback(null);
+    try {
+      const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}/switch-account`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account_id: accountId }),
+      });
+      const data = await res.json().catch(() => ({ switched: false, message: 'Switch request failed' }));
+      setSwitchFeedback({
+        ok: Boolean(data.switched),
+        msg: data.message || (data.switched ? 'Account switched' : 'Switch failed'),
+      });
+      if (data.switched) {
+        if (deviceId === selectedDeviceIdRef.current) {
+          setSelectedAccountId(accountId);
+        }
+        await fetchDevices();
+        fetchScreen(deviceId);
+      }
+    } catch (e: any) {
+      setSwitchFeedback({ ok: false, msg: e.message || 'Switch error' });
+    } finally {
+      setSwitchingAccountId(null);
+    }
+  };
+
+  const handleAddAccount = async (handle: string, displayName: string, cloneFromId?: string) => {
+    if (!selectedDevice) return;
+    const res = await fetch(`/api/devices/${encodeURIComponent(selectedDevice.device_id)}/accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        handle,
+        display_name: displayName,
+        clone_from_account_id: cloneFromId,
+      }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      await fetchDevices();
+      if (data.account?.account_id) {
+        setSelectedAccountId(data.account.account_id);
+      }
+    }
+  };
+
+  const handleToggleAccountEnabled = async (account: AccountProfile) => {
+    await fetch(`/api/accounts/${encodeURIComponent(account.account_id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: !account.enabled }),
+    });
+    fetchDevices();
+  };
+
+  const handleDeleteAccount = async (accountId: string) => {
+    await fetch(`/api/accounts/${encodeURIComponent(accountId)}`, { method: 'DELETE' });
+    await fetchDevices();
+  };
+
+  const handleRunAllAccountsSequentially = async (overrideDeviceId?: string) => {
+    const did = overrideDeviceId || selectedDeviceIdRef.current;
+    if (!did) return;
+    const res = await fetch(
+      `/api/devices/${encodeURIComponent(did)}/start-all-accounts?duration_minutes=${selectedDuration}`,
+      { method: 'POST' }
+    );
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Could not start sequential batch' }));
+      alert(err.detail || 'Could not start sequential batch');
+    }
+    fetchDevices();
+  };
+
+  const handleLaunchWda = async (deviceId: string) => {
+    setWdaLaunching((prev) => ({ ...prev, [deviceId]: true }));
+    try {
+      await fetch(`/api/devices/${encodeURIComponent(deviceId)}/launch-wda`, { method: 'POST' });
+      setTimeout(() => fetchDevices(), 2000);
+    } finally {
+      setTimeout(() => {
+        setWdaLaunching((prev) => ({ ...prev, [deviceId]: false }));
+      }, 4000);
+    }
   };
 
   const handleTestTags = async () => {
     try {
       setIsTestingTags(true);
-      const res = await fetch('/api/actions/test-tags', { method: 'POST' });
+      const res = await fetch(deviceActionUrl('test-tags'), { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
         setTagTestResult(data);
@@ -601,7 +800,7 @@ export default function App() {
   };
 
   const handleSkip = async () => {
-    await fetch('/api/actions/skip', { method: 'POST' });
+    await fetch(deviceActionUrl('skip'), { method: 'POST' });
   };
 
   const handleTestSwipe = async () => {
@@ -616,7 +815,7 @@ export default function App() {
         },
         ...logs.slice(0, 50),
       ]);
-      const res = await fetch('/api/actions/test-swipe', { method: 'POST' });
+      const res = await fetch(deviceActionUrl('test-swipe'), { method: 'POST' });
       const data = await res.json().catch(() => ({ status: 'error' }));
       if (res.ok && data.status === 'ok') {
         setActivityLogs((logs) => [
@@ -654,7 +853,7 @@ export default function App() {
   };
 
   const handleTestLike = async () => {
-    await fetch('/api/actions/test-like', { method: 'POST' });
+    await fetch(deviceActionUrl('test-like'), { method: 'POST' });
   };
 
   const handleTestComment = async () => {
@@ -669,7 +868,7 @@ export default function App() {
         },
         ...logs.slice(0, 50),
       ]);
-      const res = await fetch('/api/actions/test-comment', { method: 'POST' });
+      const res = await fetch(deviceActionUrl('test-comment'), { method: 'POST' });
       const data = await res.json().catch(() => ({ status: 'error', message: 'Invalid response' }));
       if (res.ok && data.status === 'ok') {
         setActivityLogs((logs) => [
@@ -718,7 +917,7 @@ export default function App() {
         },
         ...logs.slice(0, 50),
       ]);
-      const res = await fetch('/api/actions/close-app', { method: 'POST' });
+      const res = await fetch(deviceActionUrl('close-app'), { method: 'POST' });
       if (res.ok) {
         setActivityLogs((logs) => [
           {
@@ -749,7 +948,7 @@ export default function App() {
         },
         ...logs.slice(0, 50),
       ]);
-      const res = await fetch('/api/actions/recover-feed', { method: 'POST' });
+      const res = await fetch(deviceActionUrl('recover-feed'), { method: 'POST' });
       const data = await res.json().catch(() => ({ status: 'error' }));
       if (res.ok && data.status === 'ok') {
         setActivityLogs((logs) => [
@@ -782,9 +981,10 @@ export default function App() {
     setIsSearching(true);
     setActiveSearchTerm(term || 'Niche Seeds');
     try {
+      const baseSearchUrl = deviceActionUrl('trigger-search');
       const url = term
-        ? `/api/actions/trigger-search?term=${encodeURIComponent(term)}`
-        : `/api/actions/trigger-search`;
+        ? `${baseSearchUrl}?term=${encodeURIComponent(term)}`
+        : baseSearchUrl;
       await fetch(url, { method: 'POST' });
     } catch (e) {
       console.error('Trigger search error', e);
@@ -802,7 +1002,10 @@ export default function App() {
     setIsSavingConfig(true);
     setSaveStatus('saving');
     try {
-      const res = await fetch('/api/config', {
+      const url = selectedAccountId
+        ? `/api/accounts/${encodeURIComponent(selectedAccountId)}/config`
+        : '/api/config';
+      const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(cfg),
@@ -813,6 +1016,7 @@ export default function App() {
           setConfig(data.config);
         }
         setSaveStatus('saved');
+        fetchDevices();
         setTimeout(() => setSaveStatus('idle'), 2500);
       } else {
         setSaveStatus('error');
@@ -944,6 +1148,136 @@ export default function App() {
     handleSaveConfig(updated);
   };
 
+  const handleCopyLlmPrompt = async () => {
+    try {
+      setIsExportingPrompt(true);
+      setAiError(null);
+      const acctParam = selectedAccountId ? `&account_id=${encodeURIComponent(selectedAccountId)}` : '';
+      const res = await fetch(`/api/niche/curated-ocr-prompt?scope=${aiScope}${acctParam}`);
+      if (!res.ok) throw new Error('Failed to fetch curated OCR prompt');
+      const data = await res.json();
+      await navigator.clipboard.writeText(data.prompt);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 3000);
+    } catch (err: any) {
+      console.error('Error copying LLM prompt:', err);
+      setAiError(err.message || 'Failed to copy prompt');
+    } finally {
+      setIsExportingPrompt(false);
+    }
+  };
+
+  const handleDownloadLlmPromptJson = async () => {
+    try {
+      setIsExportingPrompt(true);
+      setAiError(null);
+      const acctParam = selectedAccountId ? `&account_id=${encodeURIComponent(selectedAccountId)}` : '';
+      const res = await fetch(`/api/niche/curated-ocr-prompt?scope=${aiScope}${acctParam}`);
+      if (!res.ok) throw new Error('Failed to fetch curated OCR prompt');
+      const data = await res.json();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `niche_ocr_prompt_${aiScope}_${Date.now()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      console.error('Error downloading prompt JSON:', err);
+      setAiError(err.message || 'Failed to export prompt');
+    } finally {
+      setIsExportingPrompt(false);
+    }
+  };
+
+  const handleGenerateWithAi = async () => {
+    try {
+      setIsGeneratingAi(true);
+      setAiError(null);
+      setApplySuccessMsg(null);
+      const res = await fetch('/api/niche/generate-tags', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scope: aiScope,
+          device_id: selectedDeviceId || undefined,
+          account_id: selectedAccountId || undefined,
+          api_key: aiOpenAiKey.trim() || undefined,
+          model: aiModel,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || 'Failed to generate niche tags');
+      }
+      const suggestions: NicheSuggestions = data.suggestions || { search_seeds: [], target_keywords: [] };
+      setAiSuggestions(suggestions);
+
+      const seedsMap: Record<string, boolean> = {};
+      suggestions.search_seeds.forEach((s) => {
+        seedsMap[s.term] = true;
+      });
+      setSelectedSeeds(seedsMap);
+
+      const kwsMap: Record<string, boolean> = {};
+      suggestions.target_keywords.forEach((k) => {
+        kwsMap[k.keyword] = true;
+      });
+      setSelectedKeywords(kwsMap);
+
+      setAiSuggestionsModalOpen(true);
+    } catch (err: any) {
+      console.error('Error generating niche tags:', err);
+      setAiError(err.message || 'Generation error');
+    } finally {
+      setIsGeneratingAi(false);
+    }
+  };
+
+  const handleApplySelectedAiTags = async () => {
+    if (!aiSuggestions) return;
+    try {
+      setIsApplyingTags(true);
+      const search_seeds = aiSuggestions.search_seeds
+        .filter((s) => selectedSeeds[s.term])
+        .map((s) => s.term);
+      const target_keywords = aiSuggestions.target_keywords
+        .filter((k) => selectedKeywords[k.keyword])
+        .map((k) => k.keyword);
+
+      const res = await fetch('/api/niche/apply-tags', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          search_seeds,
+          target_keywords,
+          account_id: selectedAccountId || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to apply tags');
+
+      if (config) {
+        setConfig({
+          ...config,
+          niche: data.config,
+        });
+      }
+      setApplySuccessMsg(
+        `Successfully added ${data.added_seeds?.length || 0} search seeds & ${data.added_keywords?.length || 0} target keywords!`
+      );
+      setTimeout(() => {
+        setAiSuggestionsModalOpen(false);
+        setApplySuccessMsg(null);
+      }, 1800);
+    } catch (err: any) {
+      console.error('Error applying tags:', err);
+      setAiError(err.message || 'Failed to apply tags');
+    } finally {
+      setIsApplyingTags(false);
+    }
+  };
+
   const formatSeconds = (sec: number) => {
     const mins = Math.floor(sec / 60);
     const secs = sec % 60;
@@ -978,13 +1312,13 @@ export default function App() {
           <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-gray-900 border border-gray-800 text-xs">
             <Smartphone className="w-4 h-4 text-gray-400" />
             <span className="text-gray-300">
-              iPhone: {device?.connected ? (
+              {selectedDevice?.name || 'iPhone'}: {(selectedDevice?.wda_alive ?? device?.connected) ? (
                 <span className="text-emerald-400 font-semibold inline-flex items-center gap-1">
                   <CheckCircle2 className="w-3.5 h-3.5" /> WDA Online
                 </span>
               ) : (
                 <span className="text-amber-400 font-semibold inline-flex items-center gap-1">
-                  <XCircle className="w-3.5 h-3.5" /> WDA Offline (Port 8100)
+                  <XCircle className="w-3.5 h-3.5" /> WDA Offline
                 </span>
               )}
             </span>
@@ -1078,7 +1412,7 @@ export default function App() {
             </button>
             {(stats.state === 'RUNNING' || stats.state === 'PAUSED' || isSearching) && (
               <button
-                onClick={handleStop}
+                onClick={() => handleStop()}
                 className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white shadow-md shadow-rose-600/30 flex items-center gap-1.5 transition animate-pulse"
                 title="Stop current session or search action"
               >
@@ -1090,6 +1424,19 @@ export default function App() {
         </div>
       </header>
 
+      <FleetBar
+        devices={devices}
+        selectedDeviceId={selectedDevice?.device_id || selectedDeviceId}
+        viewMode={viewMode}
+        isDiscovering={isDiscovering}
+        isFleetBusy={isFleetBusy}
+        onSelectViewMode={setViewMode}
+        onSelectDevice={(did) => setSelectedDeviceId(did)}
+        onDiscoverDevices={handleDiscoverDevices}
+        onStartAllDevices={handleStartAllDevices}
+        onStopAllDevices={handleStopAllDevices}
+      />
+
       {/* Captcha Alert Banner */}
       {stats.state === 'CAPTCHA_HALTED' && (
         <div className="bg-amber-500/10 border-b border-amber-500/30 px-6 py-3 flex items-center justify-between text-amber-300 text-sm animate-pulse">
@@ -1100,7 +1447,7 @@ export default function App() {
             </span>
           </div>
           <button
-            onClick={handleResume}
+            onClick={() => handleResume()}
             className="px-4 py-1.5 rounded-lg bg-amber-500 text-black font-semibold text-xs hover:bg-amber-400 transition shadow"
           >
             I Solved It, Resume Session
@@ -1108,8 +1455,45 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Grid Workspace */}
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6 p-6 max-w-7xl mx-auto w-full">
+      {viewMode === 'fleet' ? (
+        <FleetOverview
+          devices={devices}
+          screens={deviceScreens}
+          selectedDuration={selectedDuration}
+          wdaLaunching={wdaLaunching}
+          onOpenDevice={(did) => {
+            setSelectedDeviceId(did);
+            setViewMode('device');
+          }}
+          onStartDevice={(did, aid) => handleStart(did, aid)}
+          onPauseDevice={(did) => handlePause(did)}
+          onResumeDevice={(did) => handleResume(did)}
+          onStopDevice={(did) => handleStop(did)}
+          onStartAllAccounts={(did) => handleRunAllAccountsSequentially(did)}
+          onCaptureScreen={(did) => fetchScreen(did)}
+          onLaunchWda={handleLaunchWda}
+          onSwitchAccount={handleSwitchAccountOnDevice}
+          onDiscoverDevices={handleDiscoverDevices}
+        />
+      ) : (
+        <div className="flex-1 flex flex-col gap-5 p-6 max-w-7xl mx-auto w-full">
+          {selectedDevice && (
+            <AccountManager
+              device={selectedDevice}
+              selectedAccountId={selectedAccountId}
+              switchingAccountId={switchingAccountId}
+              switchFeedback={switchFeedback}
+              onSelectAccount={(aid) => setSelectedAccountId(aid)}
+              onSwitchNow={(aid) => handleSwitchAccountOnDevice(selectedDevice.device_id, aid)}
+              onAddAccount={handleAddAccount}
+              onToggleAccountEnabled={handleToggleAccountEnabled}
+              onDeleteAccount={handleDeleteAccount}
+              onRunAllSequentially={() => handleRunAllAccountsSequentially(selectedDevice.device_id)}
+            />
+          )}
+
+          {/* Main Grid Workspace */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 w-full">
         {/* Left Column: iPhone Screen Mirror & Session Controls (5 cols) */}
         <div className="lg:col-span-5 flex flex-col items-center">
           {/* Mirror Header Controls */}
@@ -1130,7 +1514,7 @@ export default function App() {
                 {autoMirror ? 'Auto (2s) ON' : 'Auto OFF'}
               </button>
               <button
-                onClick={fetchScreen}
+                onClick={() => fetchScreen()}
                 title="Refresh Screen"
                 className="p-1 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white transition"
               >
@@ -1156,7 +1540,7 @@ export default function App() {
                 />
               ) : (
                 <div
-                  onClick={fetchScreen}
+                  onClick={() => fetchScreen()}
                   className="flex-1 flex flex-col items-center justify-center p-6 text-center text-gray-500 cursor-pointer hover:bg-white/[0.02] transition"
                 >
                   <Smartphone className="w-16 h-16 stroke-1 text-gray-600 mb-3" />
@@ -1230,21 +1614,21 @@ export default function App() {
             <div className="grid grid-cols-2 gap-2">
               {stats.state === 'RUNNING' ? (
                 <button
-                  onClick={handlePause}
+                  onClick={() => handlePause()}
                   className="flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 text-xs font-semibold transition"
                 >
                   <Pause className="w-4 h-4" /> Pause
                 </button>
               ) : stats.state === 'PAUSED' ? (
                 <button
-                  onClick={handleResume}
+                  onClick={() => handleResume()}
                   className="flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-xs font-semibold transition"
                 >
                   <Play className="w-4 h-4" /> Resume
                 </button>
               ) : (
                 <button
-                  onClick={handleStart}
+                  onClick={() => handleStart()}
                   className="flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-gradient-to-r from-pink-600 to-rose-600 hover:from-pink-500 hover:to-rose-500 text-white shadow-lg shadow-pink-500/20 text-xs font-semibold transition"
                 >
                   <Play className="w-4 h-4 fill-current" /> Start Warming
@@ -1252,7 +1636,7 @@ export default function App() {
               )}
 
               <button
-                onClick={handleStop}
+                onClick={() => handleStop()}
                 disabled={stats.state !== 'RUNNING' && stats.state !== 'PAUSED' && !isSearching}
                 className={`flex items-center justify-center gap-2 py-2 px-3 rounded-xl border text-xs font-semibold transition ${
                   stats.state === 'RUNNING' || stats.state === 'PAUSED' || isSearching
@@ -1273,13 +1657,7 @@ export default function App() {
             </button>
 
             <button
-              onClick={async () => {
-                const res = await fetch('/api/actions/capture-screen', { method: 'POST' });
-                if (res.ok) {
-                  const data = await res.json();
-                  if (data.image) setScreenB64(data.image);
-                }
-              }}
+              onClick={() => fetchScreen()}
               className="w-full flex items-center justify-center gap-2 py-2 rounded-xl bg-gray-900 hover:bg-gray-800 text-gray-400 border border-gray-800 text-xs font-medium transition"
             >
               <Smartphone className="w-3.5 h-3.5 text-pink-400" /> Capture Screen Snapshot
@@ -1934,7 +2312,7 @@ export default function App() {
 
                         <button
                           type="button"
-                          onClick={handleStop}
+                          onClick={() => handleStop()}
                           disabled={!isSearching && stats.state !== 'RUNNING' && stats.state !== 'PAUSED'}
                           className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition flex items-center justify-center gap-1.5 border ${
                             isSearching || stats.state === 'RUNNING' || stats.state === 'PAUSED'
@@ -1947,6 +2325,145 @@ export default function App() {
                         </button>
                       </div>
                     </div>
+                  </div>
+
+                  {/* AI Niche Expansion & Tag Discovery Card */}
+                  <div className="p-4 rounded-xl bg-gradient-to-br from-purple-950/40 via-gray-900 to-gray-950 border border-purple-500/30 flex flex-col gap-3 shadow-lg shadow-purple-950/20">
+                    <div className="flex items-start justify-between">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <Sparkles className="w-4 h-4 text-purple-400" />
+                          <span className="text-xs font-bold text-gray-100">
+                            AI Niche Targeting Expansion
+                          </span>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 font-mono font-medium border border-purple-500/30">
+                            Lifecycle Discovery
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-gray-400 mt-1 max-w-xl">
+                          Mines historical video captions & hashtags parsed by Apple Vision OCR to discover fresh search seeds and target tags.
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowAiKeyInput(!showAiKeyInput)}
+                        className="px-2 py-1 rounded-lg bg-gray-800/80 hover:bg-gray-800 text-gray-400 hover:text-gray-200 border border-gray-700 text-[11px] flex items-center gap-1.5 transition cursor-pointer"
+                        title="Configure OpenAI API Key & Model"
+                      >
+                        <Key className="w-3 h-3 text-purple-400" />
+                        {aiOpenAiKey ? 'Key Configured' : 'Set API Key'}
+                      </button>
+                    </div>
+
+                    {/* Collapsible API Key & Model Settings */}
+                    {showAiKeyInput && (
+                      <div className="p-3 rounded-lg bg-black/40 border border-gray-800 flex flex-col gap-2">
+                        <div className="flex items-center justify-between text-xs text-gray-300 font-medium">
+                          <span>OpenAI Configuration</span>
+                          <span className="text-[10px] text-gray-500">Stored in browser localStorage</span>
+                        </div>
+                        <div className="flex gap-2">
+                          <input
+                            type="password"
+                            placeholder="sk-proj-..."
+                            value={aiOpenAiKey}
+                            onChange={(e) => {
+                              setAiOpenAiKey(e.target.value);
+                              localStorage.setItem('click_it_openai_key', e.target.value.trim());
+                            }}
+                            className="flex-1 bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-3 py-1.5 outline-none focus:border-purple-500"
+                          />
+                          <select
+                            value={aiModel}
+                            onChange={(e) => setAiModel(e.target.value)}
+                            className="bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-2.5 py-1.5 outline-none focus:border-purple-500 cursor-pointer"
+                          >
+                            <option value="gpt-4o-mini">gpt-4o-mini (Fast & Cheap)</option>
+                            <option value="gpt-4o">gpt-4o (Max Reasoning)</option>
+                          </select>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Scope Selector & Execution Row */}
+                    <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1 border-t border-purple-500/10">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] text-gray-400 font-medium">Session History Scope:</span>
+                        <select
+                          value={aiScope}
+                          onChange={(e: any) => setAiScope(e.target.value)}
+                          className="bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-2.5 py-1.5 outline-none focus:border-purple-500 cursor-pointer"
+                        >
+                          <option value="last_1">Last Session Only</option>
+                          <option value="last_5">Last 5 Sessions (Recommended)</option>
+                          <option value="last_10">Last 10 Sessions</option>
+                          <option value="all">All Sessions (Full History)</option>
+                        </select>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {/* Copy Formatted Prompt Button */}
+                        <button
+                          type="button"
+                          onClick={handleCopyLlmPrompt}
+                          disabled={isExportingPrompt}
+                          className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 rounded-lg text-xs font-medium transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          title="Copy formatted prompt to clipboard for ChatGPT or Claude web"
+                        >
+                          {copiedPrompt ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              <span className="text-emerald-400">Prompt Copied!</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5 text-gray-400" />
+                              <span>Copy LLM Prompt</span>
+                            </>
+                          )}
+                        </button>
+
+                        {/* Export JSON Button */}
+                        <button
+                          type="button"
+                          onClick={handleDownloadLlmPromptJson}
+                          disabled={isExportingPrompt}
+                          className="px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 rounded-lg text-xs transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          title="Download curated OCR captions dataset as JSON"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </button>
+
+                        {/* Direct OpenAI Execution Button */}
+                        <button
+                          type="button"
+                          onClick={handleGenerateWithAi}
+                          disabled={isGeneratingAi}
+                          className="px-3.5 py-1.5 bg-gradient-to-r from-purple-600 to-pink-600 hover:from-purple-500 hover:to-pink-500 text-white rounded-lg text-xs font-semibold transition flex items-center gap-1.5 shadow-md shadow-purple-500/20 cursor-pointer disabled:opacity-50"
+                        >
+                          {isGeneratingAi ? (
+                            <>
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                              Analyzing with AI...
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles className="w-3.5 h-3.5 text-purple-200" />
+                              Generate Tags with AI
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Error Banner */}
+                    {aiError && (
+                      <div className="p-2.5 rounded-lg bg-rose-950/40 border border-rose-500/40 text-rose-300 text-xs flex items-center justify-between">
+                        <span>{aiError}</span>
+                        <button onClick={() => setAiError(null)} className="text-rose-400 hover:text-white px-1">✕</button>
+                      </div>
+                    )}
                   </div>
 
                   <button
@@ -2580,40 +3097,60 @@ export default function App() {
                 <div className="space-y-4 text-xs">
                   <div className="p-3 bg-gray-900 border border-gray-800 rounded-xl">
                     <div className="flex items-center justify-between">
-                      <span className="font-semibold text-gray-200">Autonomous Daily Routine</span>
-                      <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 font-medium text-[10px]">
-                        Active (3 Sessions/Day)
+                      <span className="font-semibold text-gray-200">
+                        Smart Per-Device Multi-Account Routine ({selectedDevice?.name || 'iPhone'})
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-full font-medium text-[10px] ${
+                        selectedDevice?.scheduler?.enabled
+                          ? 'bg-emerald-500/20 text-emerald-400'
+                          : 'bg-gray-800 text-gray-400'
+                      }`}>
+                        {selectedDevice?.scheduler?.enabled
+                          ? `Active (${selectedDevice.scheduler.upcoming.length} Planned Slots)`
+                          : 'Scheduler Disabled'}
                       </span>
                     </div>
                     <p className="text-gray-400 mt-1 leading-relaxed text-[11px]">
-                      The engine automatically wakes up during natural daily human windows with randomized start jitter (±20 mins) to browse FYP.
+                      Sessions across accounts on the same iPhone are automatically spaced with 10–15 minute cooldown gaps so they never collide.
                     </p>
                   </div>
 
                   <div className="space-y-2">
-                    <div className="p-3 bg-gray-900/60 border border-gray-800 rounded-xl flex items-center justify-between">
-                      <div>
-                        <span className="font-semibold text-gray-200 block">Morning Session</span>
-                        <span className="text-[11px] text-gray-500">08:30 - 10:15 Window • 12-24 mins</span>
-                      </div>
-                      <span className="text-xs text-gray-400">Scheduled</span>
-                    </div>
-
-                    <div className="p-3 bg-gray-900/60 border border-gray-800 rounded-xl flex items-center justify-between">
-                      <div>
-                        <span className="font-semibold text-gray-200 block">Lunch Session</span>
-                        <span className="text-[11px] text-gray-500">12:45 - 14:30 Window • 12-24 mins</span>
-                      </div>
-                      <span className="text-xs text-gray-400">Scheduled</span>
-                    </div>
-
-                    <div className="p-3 bg-gray-900/60 border border-gray-800 rounded-xl flex items-center justify-between">
-                      <div>
-                        <span className="font-semibold text-gray-200 block">Evening Session</span>
-                        <span className="text-[11px] text-gray-500">19:30 - 22:15 Window • 15-30 mins</span>
-                      </div>
-                      <span className="text-xs text-gray-400">Scheduled</span>
-                    </div>
+                    {(selectedDevice?.scheduler?.upcoming || []).length > 0 ? (
+                      selectedDevice!.scheduler!.upcoming.map((slot, idx) => (
+                        <div
+                          key={`${slot.account_id}-${slot.window}-${idx}`}
+                          className="p-3 bg-gray-900/60 border border-gray-800 rounded-xl flex items-center justify-between gap-3"
+                        >
+                          <div className="flex items-center gap-3">
+                            <span className="px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/25 font-mono text-[11px]">
+                              @{slot.account_handle}
+                            </span>
+                            <div>
+                              <span className="font-semibold text-gray-200 capitalize block">
+                                {slot.window} Window
+                              </span>
+                              <span className="text-[11px] text-gray-500">
+                                Starts {slot.start_time} • {slot.duration_minutes} mins
+                              </span>
+                            </div>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                              slot.executed
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-gray-800 text-gray-300'
+                            }`}
+                          >
+                            {slot.executed ? 'Executed' : 'Scheduled'}
+                          </span>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-gray-500 text-center py-6">
+                        No scheduled slots for enabled accounts on this device.
+                      </p>
+                    )}
                   </div>
                 </div>
               )}
@@ -2630,6 +3167,25 @@ export default function App() {
                       <p className="text-[11px] text-gray-400 mt-1 max-w-xl leading-relaxed">
                         Persistent session records, itemized video interaction logs, and the 4-Factor Account Warming Health Score.
                       </p>
+                      <div className="flex items-center gap-1.5 mt-2.5">
+                        {(['account', 'device', 'fleet'] as const).map((scope) => (
+                          <button
+                            key={scope}
+                            onClick={() => setAnalyticsScope(scope)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                              analyticsScope === scope
+                                ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                                : 'bg-gray-900/70 text-gray-400 border-gray-800 hover:text-gray-200'
+                            }`}
+                          >
+                            {scope === 'account'
+                              ? 'Current Account'
+                              : scope === 'device'
+                              ? 'Current Device'
+                              : 'All Fleet'}
+                          </button>
+                        ))}
+                      </div>
                     </div>
 
                     <div className="flex items-center gap-2 flex-wrap">
@@ -2642,14 +3198,20 @@ export default function App() {
                       </button>
 
                       <button
-                        onClick={() => window.open('/api/sessions/export/download?format=csv', '_blank')}
+                        onClick={() => {
+                          const qs = getScopeQuery();
+                          window.open(`/api/sessions/export/download?format=csv${qs ? `&${qs}` : ''}`, '_blank');
+                        }}
                         className="px-2.5 py-1.5 rounded-xl bg-cyan-950/40 hover:bg-cyan-900/50 text-cyan-300 border border-cyan-500/40 text-xs font-medium transition flex items-center gap-1.5"
                       >
                         <Download className="w-3.5 h-3.5" /> Export CSV
                       </button>
 
                       <button
-                        onClick={() => window.open('/api/sessions/export/download?format=json', '_blank')}
+                        onClick={() => {
+                          const qs = getScopeQuery();
+                          window.open(`/api/sessions/export/download?format=json${qs ? `&${qs}` : ''}`, '_blank');
+                        }}
                         className="px-2.5 py-1.5 rounded-xl bg-gray-900 hover:bg-gray-800 text-gray-300 border border-gray-700 text-xs font-medium transition flex items-center gap-1.5"
                       >
                         <FileText className="w-3.5 h-3.5 text-purple-400" /> Export JSON
@@ -3130,7 +3692,223 @@ export default function App() {
             </div>
           </div>
         </div>
-      </div>
+        </div>
+        </div>
+      )}
+
+      {/* AI Niche Suggestions Review Modal */}
+      {aiSuggestionsModalOpen && aiSuggestions && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn">
+          <div className="bg-[#12131a] border border-gray-800 rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col shadow-2xl overflow-hidden">
+            {/* Modal Header */}
+            <div className="p-4 border-b border-gray-800 flex items-center justify-between bg-gray-900/40">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-purple-500/10 border border-purple-500/20 text-purple-400">
+                  <Sparkles className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-gray-100 flex items-center gap-2">
+                    Review Discovered Niche Tags & Seeds
+                  </h3>
+                  <p className="text-[11px] text-gray-400">
+                    Select candidate tags to add to your account targeting configuration.
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setAiSuggestionsModalOpen(false)}
+                className="text-gray-400 hover:text-gray-200 text-sm p-1 rounded-lg hover:bg-gray-800 transition cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Modal Scrollable Body */}
+            <div className="p-5 overflow-y-auto space-y-5 flex-1">
+              {/* Category 1: Search Seeds */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-cyan-300 flex items-center gap-1.5">
+                      <Search className="w-3.5 h-3.5" /> Recommended Search Seeds ({aiSuggestions.search_seeds.length})
+                    </span>
+                    <span className="text-[10px] text-gray-500">Searched to steer FYP algorithm</span>
+                  </div>
+                  {aiSuggestions.search_seeds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allSelected = aiSuggestions.search_seeds.every((s) => selectedSeeds[s.term]);
+                        const updated = { ...selectedSeeds };
+                        aiSuggestions.search_seeds.forEach((s) => {
+                          updated[s.term] = !allSelected;
+                        });
+                        setSelectedSeeds(updated);
+                      }}
+                      className="text-[11px] text-cyan-400 hover:text-cyan-300 cursor-pointer"
+                    >
+                      {aiSuggestions.search_seeds.every((s) => selectedSeeds[s.term]) ? 'Deselect All' : 'Select All'}
+                    </button>
+                  )}
+                </div>
+
+                {aiSuggestions.search_seeds.length === 0 ? (
+                  <p className="text-[11px] text-gray-500 italic p-3 rounded-lg bg-gray-900/50 border border-gray-800">
+                    No new search seeds suggested (all identified terms already exist in active configuration).
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2">
+                    {aiSuggestions.search_seeds.map((s) => (
+                      <label
+                        key={s.term}
+                        className={`p-2.5 rounded-xl border flex items-start gap-3 cursor-pointer transition select-none ${
+                          selectedSeeds[s.term]
+                            ? 'bg-cyan-950/20 border-cyan-500/40 text-gray-200'
+                            : 'bg-gray-900/40 border-gray-800 text-gray-400'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={!!selectedSeeds[s.term]}
+                          onChange={(e) =>
+                            setSelectedSeeds((prev) => ({ ...prev, [s.term]: e.target.checked }))
+                          }
+                          className="accent-cyan-500 rounded mt-0.5"
+                        />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-xs font-bold text-cyan-300">
+                              🔍 {s.term}
+                            </span>
+                          </div>
+                          {s.reason && (
+                            <p className="text-[11px] text-gray-400 mt-0.5">{s.reason}</p>
+                          )}
+                        </div>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Category 2: Target Keywords */}
+              <div className="pt-2 border-t border-gray-800/80">
+                <div className="flex items-center justify-between mb-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-pink-400 flex items-center gap-1.5">
+                      <Tag className="w-3.5 h-3.5" /> Recommended Target Keywords ({aiSuggestions.target_keywords.length})
+                    </span>
+                    <span className="text-[10px] text-gray-500">Evaluated on video captions via OCR</span>
+                  </div>
+                  {aiSuggestions.target_keywords.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allSelected = aiSuggestions.target_keywords.every((k) => selectedKeywords[k.keyword]);
+                        const updated = { ...selectedKeywords };
+                        aiSuggestions.target_keywords.forEach((k) => {
+                          updated[k.keyword] = !allSelected;
+                        });
+                        setSelectedKeywords(updated);
+                      }}
+                      className="text-[11px] text-pink-400 hover:text-pink-300 cursor-pointer"
+                    >
+                      {aiSuggestions.target_keywords.every((k) => selectedKeywords[k.keyword]) ? 'Deselect All' : 'Select All'}
+                    </button>
+                  )}
+                </div>
+
+                {aiSuggestions.target_keywords.length === 0 ? (
+                  <p className="text-[11px] text-gray-500 italic p-3 rounded-lg bg-gray-900/50 border border-gray-800">
+                    No new target keywords suggested (all identified terms already exist in active configuration).
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2">
+                    {aiSuggestions.target_keywords.map((k) => (
+                      <label
+                        key={k.keyword}
+                        className={`p-2.5 rounded-xl border flex items-start gap-3 cursor-pointer transition select-none ${
+                          selectedKeywords[k.keyword]
+                            ? 'bg-pink-950/20 border-pink-500/40 text-gray-200'
+                            : 'bg-gray-900/40 border-gray-800 text-gray-400'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={!!selectedKeywords[k.keyword]}
+                          onChange={(e) =>
+                            setSelectedKeywords((prev) => ({ ...prev, [k.keyword]: e.target.checked }))
+                          }
+                          className="accent-pink-500 rounded mt-0.5"
+                        />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-xs font-bold text-pink-300">
+                              #{k.keyword}
+                            </span>
+                          </div>
+                          {k.reason && (
+                            <p className="text-[11px] text-gray-400 mt-0.5">{k.reason}</p>
+                          )}
+                        </div>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {applySuccessMsg && (
+                <div className="p-3 rounded-xl bg-emerald-950/50 border border-emerald-500/40 text-emerald-300 text-xs flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                  <span>{applySuccessMsg}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="p-4 border-t border-gray-800 flex items-center justify-between bg-gray-900/30">
+              <span className="text-xs text-gray-400">
+                Selected: <strong className="text-white">
+                  {Object.values(selectedSeeds).filter(Boolean).length +
+                    Object.values(selectedKeywords).filter(Boolean).length}
+                </strong> tags
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAiSuggestionsModalOpen(false)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium text-gray-400 hover:text-gray-200 hover:bg-gray-800 transition cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleApplySelectedAiTags}
+                  disabled={
+                    isApplyingTags ||
+                    Object.values(selectedSeeds).filter(Boolean).length +
+                      Object.values(selectedKeywords).filter(Boolean).length ===
+                      0
+                  }
+                  className="px-4 py-2 bg-gradient-to-r from-purple-600 to-pink-600 hover:from-purple-500 hover:to-pink-500 text-white rounded-lg text-xs font-semibold transition flex items-center gap-1.5 shadow-md shadow-purple-500/20 disabled:opacity-50 cursor-pointer"
+                >
+                  {isApplyingTags ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      Applying to Config...
+                    </>
+                  ) : (
+                    <>
+                      <Check className="w-3.5 h-3.5" />
+                      Apply Selected Tags to Config
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
