@@ -19,9 +19,31 @@ from src.platforms.instagram.visual_signatures import (
     DEFAULT_IG_TEMPLATES_DIR,
     build_instagram_visual_verifier,
 )
+from src.platforms.youtube.visual_signatures import (
+    DEFAULT_YT_TEMPLATES_DIR,
+    build_youtube_visual_verifier,
+)
 from src.vision.visual_verifier import draw_visual_probes_overlay
 
 TEMPLATE_SIZE = (28, 28)
+
+YT_SCREEN_CAPTURE_SPECS: Dict[str, Dict[str, Tuple[float, float, float, float]]] = {
+    "shorts_feed": {
+        "heart_outline.png": (0.892, 0.511, 0.948, 0.539),
+        "comment_outline.png": (0.892, 0.578, 0.948, 0.606),
+        "share_outline.png": (0.892, 0.712, 0.948, 0.740),
+        "tab_shorts_active.png": (0.266, 0.912, 0.334, 0.946),
+    },
+    "search_short": {
+        "heart_outline.png": (0.892, 0.511, 0.948, 0.539),
+        "comment_outline.png": (0.892, 0.578, 0.948, 0.606),
+        "share_outline.png": (0.892, 0.712, 0.948, 0.740),
+        "back_chevron.png": (0.042, 0.062, 0.088, 0.090),
+    },
+    "home": {
+        "tab_home_active.png": (0.070, 0.912, 0.138, 0.946),
+    },
+}
 
 BOOTSTRAP_SPECS: Dict[str, Tuple[str, Tuple[float, float, float, float]]] = {
     "heart_outline.png": (
@@ -111,15 +133,16 @@ def bootstrap_templates(templates_dir: str = DEFAULT_IG_TEMPLATES_DIR) -> int:
     return saved
 
 
-def capture_from_device(wda_url: str, screen_kind: str, templates_dir: str) -> int:
-    if screen_kind not in SCREEN_CAPTURE_SPECS:
-        raise ValueError(f"Unsupported screen '{screen_kind}'. Choose from: {', '.join(SCREEN_CAPTURE_SPECS)}")
+def capture_from_device(wda_url: str, screen_kind: str, templates_dir: str, platform: str = "instagram") -> int:
+    specs_map = YT_SCREEN_CAPTURE_SPECS if platform == "youtube" else SCREEN_CAPTURE_SPECS
+    if screen_kind not in specs_map:
+        raise ValueError(f"Unsupported screen '{screen_kind}' for {platform}. Choose from: {', '.join(specs_map)}")
     from src.bridge.wda_client import WDAClient
 
     client = WDAClient(base_url=wda_url)
     img = client.screenshot()
     saved = 0
-    for tmpl_name, region in SCREEN_CAPTURE_SPECS[screen_kind].items():
+    for tmpl_name, region in specs_map[screen_kind].items():
         out_path = os.path.join(templates_dir, tmpl_name)
         _save_crop(img, region, out_path)
         saved += 1
@@ -127,11 +150,15 @@ def capture_from_device(wda_url: str, screen_kind: str, templates_dir: str) -> i
     return saved
 
 
-def verify_image(image_path: str, templates_dir: str, debug_out: str = "") -> int:
+def verify_image(image_path: str, templates_dir: str, debug_out: str = "", platform: str = "instagram") -> int:
     if not os.path.isfile(image_path):
         print(f"[ERROR] Image not found: {image_path}")
         return 1
-    verifier = build_instagram_visual_verifier(templates_dir=templates_dir)
+    verifier = (
+        build_youtube_visual_verifier(templates_dir=templates_dir)
+        if platform == "youtube"
+        else build_instagram_visual_verifier(templates_dir=templates_dir)
+    )
     with Image.open(image_path) as im:
         res = verifier.classify(im)
         print(json.dumps(res.to_dict(), indent=2))
@@ -145,25 +172,30 @@ def verify_image(image_path: str, templates_dir: str, debug_out: str = "") -> in
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Bootstrap and verify Instagram visual ROI templates.")
-    parser.add_argument("--templates-dir", default=DEFAULT_IG_TEMPLATES_DIR)
+    parser = argparse.ArgumentParser(description="Bootstrap and verify Instagram/YouTube visual ROI templates.")
+    parser.add_argument("--platform", default="instagram", choices=["instagram", "youtube"])
+    parser.add_argument("--templates-dir", default="")
     parser.add_argument("--bootstrap", action="store_true", help="Bootstrap templates from logs/ screenshots.")
     parser.add_argument("--from-device", default="", help="WDA base URL to capture live templates from.")
-    parser.add_argument("--screen", default="", help="Screen type for --from-device (explore, home, reels, explore_reel, profile).")
+    parser.add_argument("--screen", default="", help="Screen type for --from-device.")
     parser.add_argument("--verify", default="", help="Verify visual classifier against a screenshot path.")
     parser.add_argument("--debug-out", default="", help="Optional path to save annotated ROI overlay PNG during --verify.")
     args = parser.parse_args()
 
+    templates_dir = args.templates_dir or (
+        DEFAULT_YT_TEMPLATES_DIR if args.platform == "youtube" else DEFAULT_IG_TEMPLATES_DIR
+    )
+
     if args.bootstrap:
-        count = bootstrap_templates(args.templates_dir)
-        print(f"Bootstrapped {count} template(s) into {args.templates_dir}")
+        count = bootstrap_templates(templates_dir)
+        print(f"Bootstrapped {count} template(s) into {templates_dir}")
     if args.from_device:
         if not args.screen:
             print("[ERROR] --screen is required with --from-device")
             return 1
-        capture_from_device(args.from_device, args.screen, args.templates_dir)
+        capture_from_device(args.from_device, args.screen, templates_dir, platform=args.platform)
     if args.verify:
-        return verify_image(args.verify, args.templates_dir, args.debug_out)
+        return verify_image(args.verify, templates_dir, args.debug_out, platform=args.platform)
     if not (args.bootstrap or args.from_device or args.verify):
         parser.print_help()
     return 0

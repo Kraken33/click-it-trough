@@ -136,7 +136,7 @@ def serve(
 @app.command()
 def test_touch(
     config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
-    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok or instagram)"),
+    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok, instagram, or youtube)"),
 ):
     """
     Tests biometric Bézier curve gestures and double-tap like on the connected iPhone.
@@ -173,7 +173,7 @@ def warm(
     config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
     device: Optional[str] = typer.Option(None, "--device", "-d", help="Target device UDID"),
     account: Optional[str] = typer.Option(None, "--account", "-a", help="Target @handle on device"),
-    platform: Optional[str] = typer.Option(None, "--platform", "-p", help="Target platform (tiktok or instagram)"),
+    platform: Optional[str] = typer.Option(None, "--platform", "-p", help="Target platform (tiktok, instagram, or youtube)"),
 ):
     """
     Runs a headless TikTok or Instagram warming session directly from the terminal.
@@ -223,7 +223,7 @@ def warm(
         cfg = deep_merge(cfg, acct_overrides)
     cfg.setdefault("device", {})
     cfg["device"]["platform"] = resolved_platform
-    if resolved_platform == "instagram" and cfg["device"].get("bundle_id") in (None, "", "com.zhiliaoapp.musically"):
+    if resolved_platform != "tiktok" and cfg["device"].get("bundle_id") in (None, "", "com.zhiliaoapp.musically"):
         cfg["device"]["bundle_id"] = driver.profile.bundle_id
 
     runner = SessionRunner(
@@ -280,7 +280,7 @@ def warm(
 def test_screen(
     config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
     recover: bool = typer.Option(False, "--recover", "-r", help="Automatically attempt recovery to feed"),
-    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok or instagram)"),
+    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok, instagram, or youtube)"),
 ):
     """
     Analyzes the current iPhone screen: detects interface type (feed, likes list, comments,
@@ -336,7 +336,7 @@ def test_screen(
 @app.command()
 def recover_now(
     config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
-    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok or instagram)"),
+    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok, instagram, or youtube)"),
 ):
     """
     Executes immediate recovery from any screen/interface back to the clean TikTok FYP or Instagram Reels feed.

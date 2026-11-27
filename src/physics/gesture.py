@@ -255,10 +255,21 @@ class BiometricGestureEngine:
         return self.client.tap(w * (tx + random.uniform(-0.012, 0.012)), h * (ty + random.uniform(-0.006, 0.006)), dwell_ms=random.randint(45, 75))
 
     def tap_reels_tab(self) -> bool:
-        """Taps the bottom-bar Reels tab (Instagram)."""
+        """Taps the bottom-bar short-form feed tab (Instagram Reels / YouTube Shorts)."""
         w, h = self.screen_width, self.screen_height
         tx, ty = self.coords.reels_tab
         return self.client.tap(w * (tx + random.uniform(-0.012, 0.012)), h * (ty + random.uniform(-0.006, 0.006)), dwell_ms=random.randint(45, 75))
+
+    def tap_shorts_tab(self) -> bool:
+        """Alias for tap_reels_tab() targeting YouTube's bottom-bar Shorts tab."""
+        return self.tap_reels_tab()
+
+    def tap_search_icon(self) -> bool:
+        """Taps the top-right Search magnifying glass icon (e.g. YouTube Shorts)."""
+        w, h = self.screen_width, self.screen_height
+        sx = w * random.uniform(*self.coords.search_icon_x_range)
+        sy = h * random.uniform(*self.coords.search_icon_y_range)
+        return self.client.tap(sx, sy, dwell_ms=random.randint(45, 75))
 
     def tap_profile_tab(self) -> bool:
         """Taps the bottom-right Profile tab."""

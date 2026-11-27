@@ -94,6 +94,8 @@ class SessionRunner:
             resolved_platform = normalize_platform(dev_cfg.get("platform"))
         elif dev_cfg.get("bundle_id") == "com.burbn.instagram":
             resolved_platform = "instagram"
+        elif dev_cfg.get("bundle_id") == "com.google.ios.youtube":
+            resolved_platform = "youtube"
         else:
             resolved_platform = "tiktok"
 
@@ -209,7 +211,10 @@ class SessionRunner:
         vv_cfg = self.config.get("visual_verification")
         if not isinstance(vv_cfg, dict):
             return
-        scope = [normalize_platform(p) for p in (vv_cfg.get("platform_scope") or ["instagram", "tiktok"])]
+        scope = [
+            normalize_platform(p)
+            for p in (vv_cfg.get("platform_scope") or ["instagram", "tiktok", "youtube"])
+        ]
         if hasattr(self.detector, "configure_visual_verification"):
             if self.platform in scope:
                 self.detector.configure_visual_verification(vv_cfg)
@@ -405,7 +410,7 @@ class SessionRunner:
 
     def _resolve_bundle_id(self) -> str:
         dev_bundle = self.config.get("device", {}).get("bundle_id")
-        if self.platform == "instagram":
+        if self.platform != "tiktok":
             if dev_bundle and dev_bundle != "com.zhiliaoapp.musically":
                 return str(dev_bundle)
             return self.profile.bundle_id
@@ -559,7 +564,7 @@ class SessionRunner:
             return self.gesture.tap_comments_icon()
 
         pre_screen = None
-        if self.platform == "instagram":
+        if self.platform in ("instagram", "youtube"):
             pre_screen = self._fresh_screen_img()
             if pre_screen is not None:
                 pre_state, _ = self.detector.detect_screen_state(pre_screen)
@@ -575,7 +580,7 @@ class SessionRunner:
                 return False
             self._broadcast_status(f"Opening comment section 💬 (attempt {attempt}/{max_retries})...")
 
-            if self.platform == "instagram":
+            if self.platform in ("instagram", "youtube"):
                 if attempt == 1:
                     cur_screen = pre_screen if pre_screen is not None else self._fresh_screen_img()
                     pre_screen = None
@@ -584,16 +589,22 @@ class SessionRunner:
                         coords = self.detector.find_comment_icon_coords(cur_screen)
                     if coords:
                         logger.info(
-                            f"Instagram comment icon detected at ({coords[0]:.1f}, {coords[1]:.1f})"
+                            f"{self.profile.display_name} comment icon detected at ({coords[0]:.1f}, {coords[1]:.1f})"
                         )
                         _tap_comment_at(coords[0], coords[1])
                     else:
                         _tap_comment_at()
                 elif attempt == 2:
-                    # Reels with inline 'Not interested | Interested' pills shift the sidebar up ~5.4%
-                    _tap_comment_at(w * 0.922, h * 0.519)
+                    if self.platform == "instagram":
+                        # Reels with inline 'Not interested | Interested' pills shift the sidebar up ~5.4%
+                        _tap_comment_at(w * 0.922, h * 0.519)
+                    else:
+                        _tap_comment_at(w * 0.920, h * 0.592)
                 else:
-                    _tap_comment_at(w * 0.922, h * 0.548)
+                    if self.platform == "instagram":
+                        _tap_comment_at(w * 0.922, h * 0.548)
+                    else:
+                        _tap_comment_at(w * 0.920, h * 0.612)
             else:
                 _tap_comment_at()
 
@@ -615,14 +626,14 @@ class SessionRunner:
                     return True
                 logger.warning(f"Comment drawer not detected on screen via OCR on attempt {attempt}")
 
-                if self.platform == "instagram" and attempt < max_retries:
+                if self.platform in ("instagram", "youtube") and attempt < max_retries:
                     is_share = self.detector.is_share_sheet_open(screen)[0]
                     is_more = (
                         hasattr(self.detector, "is_more_sheet_open")
                         and self.detector.is_more_sheet_open(screen)[0]
                     )
                     if is_share or is_more:
-                        logger.info("Dismissing accidental Share/More sheet before retrying Instagram comments...")
+                        logger.info(f"Dismissing accidental Share/More sheet before retrying {self.profile.display_name} comments...")
                         if callable(getattr(self.gesture, "swipe_down_dismiss_sheet", None)):
                             self.gesture.swipe_down_dismiss_sheet()
                         else:
@@ -655,7 +666,7 @@ class SessionRunner:
                 self.gesture.close_comments_drawer()
             elif attempt == 2 and callable(getattr(self.gesture, "swipe_down_dismiss_sheet", None)):
                 self.gesture.swipe_down_dismiss_sheet()
-            elif self.platform == "instagram":
+            elif self.platform in ("instagram", "youtube"):
                 drag_ok = self.wda.press_and_drag_with_velocity(
                     w * 0.50,
                     h * 0.16,
@@ -1285,6 +1296,13 @@ class SessionRunner:
         6. Returns to author profile and taps Follow button.
         7. Verifies button change and exits back to FYP feed (or Search stream if return_to_fyp=False).
         """
+        # Allow platform drivers to handle follow/subscribe directly (e.g. YouTube inline Subscribe)
+        driver_follow = self.driver.perform_follow_sequence(
+            self, matched_kws=matched_kws, return_to_fyp=return_to_fyp
+        )
+        if driver_follow is not None:
+            return bool(driver_follow)
+
         follow_cfg = self.config.get("follow", {})
         label_kws = ", ".join(matched_kws) if matched_kws else "seed"
         self._broadcast_status(f"🎯 [{label_kws}]: Visiting author profile...")
@@ -1722,7 +1740,7 @@ class SessionRunner:
 
             today_favorites = usage.get("favorites_count", 0) + self.stats.favorites_count
             if random.random() < fav_threshold and today_favorites < safety_cfg.get("max_daily_favorites", 15):
-                self._broadcast_status(f"Saving video ({'Save' if self.platform == 'instagram' else 'Favorite'} ⭐)")
+                self._broadcast_status(f"Saving video ({self.profile.save_action_label} ⭐)")
                 if self._perform_save_action():
                     self.stats.favorites_count += 1
                     did_favorite = True
@@ -2284,7 +2302,7 @@ class SessionRunner:
 
                     if self.stats.state == SessionState.CAPTCHA_HALTED or self._stop_event.is_set():
                         break
-                    if not search_ok and self.platform == "instagram":
+                    if not search_ok and self.platform != "tiktok":
                         if not self.driver.prepare_session_feed(self):
                             break
                     continue

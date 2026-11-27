@@ -65,4 +65,6 @@ INSTAGRAM_PROFILE = PlatformProfile(
     follow_button_color="blue",
     coords=INSTAGRAM_COORDS,
     default_config_overrides=INSTAGRAM_DEFAULT_OVERRIDES,
+    save_action_label="Save",
+    follow_action_label="Follow",
 )

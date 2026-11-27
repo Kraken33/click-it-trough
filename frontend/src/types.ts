@@ -1,4 +1,4 @@
-export type Platform = 'tiktok' | 'instagram';
+export type Platform = 'tiktok' | 'instagram' | 'youtube';
 
 export interface NicheSuggestions {
   search_seeds: Array<{ term: string; reason: string }>;

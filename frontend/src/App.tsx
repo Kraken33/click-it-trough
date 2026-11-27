@@ -52,6 +52,7 @@ import { FleetBar } from './components/FleetBar';
 import { FleetOverview } from './components/FleetOverview';
 import { AccountManager } from './components/AccountManager';
 import { FailureReportsPanel } from './components/FailureReportsPanel';
+import { ALL_PLATFORMS, getPlatformMeta, normalizePlatform } from './utils/platform';
 
 function formatDuration(totalSeconds: number): string {
   if (!totalSeconds || totalSeconds <= 0) return '0s';
@@ -282,9 +283,10 @@ export default function App() {
   const selectedDevice = devices.find((d) => d.device_id === selectedDeviceId) || devices[0] || null;
   const selectedAccount =
     selectedDevice?.accounts.find((a) => a.account_id === selectedAccountId) || selectedDevice?.accounts[0] || null;
-  const activePlatform: Platform = selectedAccount?.platform === 'instagram' ? 'instagram' : 'tiktok';
-  const platformName = activePlatform === 'instagram' ? 'Instagram' : 'TikTok';
-  const feedName = activePlatform === 'instagram' ? 'Reels' : 'FYP';
+  const activePlatform: Platform = normalizePlatform(selectedAccount?.platform);
+  const activePlatformMeta = getPlatformMeta(activePlatform);
+  const platformName = activePlatformMeta.label;
+  const feedName = activePlatformMeta.feedLabel;
   const activeWarmingStage = selectedAccount?.warming_stage || analyticsSummary?.warming_stage || null;
   const selectedDeviceIdRef = useRef<string>('');
   if (selectedDeviceId) {
@@ -1406,11 +1408,7 @@ export default function App() {
             <h1 className="text-lg font-bold tracking-tight text-white flex items-center gap-2">
               Social iOS Automation
               <span
-                className={`text-xs px-2 py-0.5 rounded-full border font-semibold ${
-                  activePlatform === 'instagram'
-                    ? 'bg-gradient-to-r from-fuchsia-500/20 to-amber-500/20 text-fuchsia-300 border-fuchsia-500/30'
-                    : 'bg-pink-500/10 text-pink-400 border-pink-500/20'
-                }`}
+                className={`text-xs px-2 py-0.5 rounded-full border font-semibold ${activePlatformMeta.headerBadgeClasses}`}
               >
                 {platformName} · {feedName}
               </span>
@@ -3437,13 +3435,9 @@ export default function App() {
                         >
                           <div className="flex items-center gap-3">
                             <span
-                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
-                                slot.platform === 'instagram'
-                                  ? 'bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/30'
-                                  : 'bg-pink-500/15 text-pink-300 border-pink-500/30'
-                              }`}
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${getPlatformMeta(slot.platform).badgeClasses}`}
                             >
-                              {slot.platform === 'instagram' ? 'IG' : 'TT'}
+                              {getPlatformMeta(slot.platform).badge}
                             </span>
                             <span className="px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/25 font-mono text-[11px]">
                               @{slot.account_handle}
@@ -3511,19 +3505,19 @@ export default function App() {
                         </div>
                         <div className="h-4 w-px bg-gray-800" />
                         <div className="flex items-center gap-1">
-                          {(['all', 'tiktok', 'instagram'] as const).map((pf) => (
+                          {(['all', ...ALL_PLATFORMS] as const).map((pf) => (
                             <button
                               key={pf}
                               onClick={() => setAnalyticsPlatform(pf)}
                               className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
                                 analyticsPlatform === pf
-                                  ? pf === 'instagram'
-                                    ? 'bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/40'
-                                    : 'bg-pink-500/20 text-pink-300 border-pink-500/40'
+                                  ? pf === 'all'
+                                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                                    : getPlatformMeta(pf).filterActiveClasses
                                   : 'bg-gray-900/70 text-gray-400 border-gray-800 hover:text-gray-200'
                               }`}
                             >
-                              {pf === 'all' ? 'All Platforms' : pf === 'instagram' ? 'Instagram' : 'TikTok'}
+                              {pf === 'all' ? 'All Platforms' : getPlatformMeta(pf).label}
                             </button>
                           ))}
                         </div>
@@ -3917,13 +3911,9 @@ export default function App() {
                                   <div>
                                     <div className="flex items-center gap-2">
                                       <span
-                                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
-                                          sess.platform === 'instagram'
-                                            ? 'bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/30'
-                                            : 'bg-pink-500/15 text-pink-300 border-pink-500/30'
-                                        }`}
+                                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${getPlatformMeta(sess.platform).badgeClasses}`}
                                       >
-                                        {sess.platform === 'instagram' ? 'IG' : 'TT'}
+                                        {getPlatformMeta(sess.platform).badge}
                                       </span>
                                       <span className="font-mono font-bold text-gray-200 text-xs">
                                         {sess.session_id}

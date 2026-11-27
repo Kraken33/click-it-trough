@@ -4,7 +4,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 PLATFORM_TIKTOK = "tiktok"
 PLATFORM_INSTAGRAM = "instagram"
-SUPPORTED_PLATFORMS: Tuple[str, ...] = (PLATFORM_TIKTOK, PLATFORM_INSTAGRAM)
+PLATFORM_YOUTUBE = "youtube"
+SUPPORTED_PLATFORMS: Tuple[str, ...] = (PLATFORM_TIKTOK, PLATFORM_INSTAGRAM, PLATFORM_YOUTUBE)
 
 
 def normalize_platform(value: Optional[str]) -> str:
@@ -12,6 +13,8 @@ def normalize_platform(value: Optional[str]) -> str:
     cleaned = (value or "").strip().lower()
     if cleaned in ("instagram", "ig"):
         return PLATFORM_INSTAGRAM
+    if cleaned in ("youtube", "yt", "shorts", "youtube_shorts", "youtube-shorts"):
+        return PLATFORM_YOUTUBE
     return PLATFORM_TIKTOK
 
 
@@ -46,6 +49,8 @@ class PlatformCoords:
     comment_close_y_range: Tuple[float, float] = (0.341, 0.353)
     back_chevron_x_range: Tuple[float, float] = (0.050, 0.072)
     back_chevron_y_range: Tuple[float, float] = (0.068, 0.080)
+    search_icon_x_range: Tuple[float, float] = (0.800, 0.835)
+    search_icon_y_range: Tuple[float, float] = (0.066, 0.084)
 
     def with_overrides(self, overrides: Optional[Dict[str, Any]]) -> "PlatformCoords":
         """Returns a copy of PlatformCoords with optional scalar/tuple config overrides applied."""
@@ -67,6 +72,8 @@ class PlatformCoords:
             "bookmark_icon_y": ("bookmark_y_range", 0.010),
             "more_icon_x": ("more_x_range", 0.020),
             "more_icon_y": ("more_y_range", 0.010),
+            "search_icon_x": ("search_icon_x_range", 0.018),
+            "search_icon_y": ("search_icon_y_range", 0.010),
         }
         for key, (field_name, span) in scalar_map.items():
             if key in overrides and overrides[key] is not None:
@@ -83,6 +90,13 @@ class PlatformCoords:
             nx = float(overrides[kx]) if kx in overrides and overrides[kx] is not None else cur_x
             ny = float(overrides[ky]) if ky in overrides and overrides[ky] is not None else cur_y
             data[field_name] = (nx, ny)
+
+        # Alias shorts_tab_x / shorts_tab_y -> reels_tab (canonical short-form feed tab)
+        if "shorts_tab_x" in overrides or "shorts_tab_y" in overrides:
+            cur_x, cur_y = data["reels_tab"]
+            nx = float(overrides["shorts_tab_x"]) if overrides.get("shorts_tab_x") is not None else cur_x
+            ny = float(overrides["shorts_tab_y"]) if overrides.get("shorts_tab_y") is not None else cur_y
+            data["reels_tab"] = (nx, ny)
 
         for field_name in list(data.keys()):
             if field_name in overrides and isinstance(overrides[field_name], (list, tuple)) and len(overrides[field_name]) == 2:
@@ -105,12 +119,15 @@ class PlatformProfile:
     follow_button_color: str
     coords: PlatformCoords
     default_config_overrides: Dict[str, Any] = field(default_factory=dict)
+    save_action_label: str = "Favorite"
+    follow_action_label: str = "Follow"
 
 
 class PlatformDriver(ABC):
     """Pluggable driver interface isolating platform-specific UI automation behavior."""
 
     profile: PlatformProfile
+    account_sheet_min_y: float = 0.25
 
     @abstractmethod
     def create_detector(self, ocr: Any) -> Any:
@@ -132,6 +149,16 @@ class PlatformDriver(ABC):
         before the main watching/swiping loop starts.
         """
         return True
+
+    def perform_follow_sequence(
+        self, runner: Any, matched_kws: List[str], return_to_fyp: bool = True
+    ) -> Optional[bool]:
+        """
+        Optional platform-specific follow/subscribe override.
+        Return True/False if handled directly (e.g. YouTube inline Subscribe),
+        or None to fall back to SessionRunner's profile-visit follow flow.
+        """
+        return None
 
     @abstractmethod
     def perform_save(self, runner: Any) -> bool:

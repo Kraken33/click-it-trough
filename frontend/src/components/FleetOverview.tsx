@@ -12,6 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { DeviceRecord } from '../types';
+import { getPlatformMeta } from '../utils/platform';
 
 interface FleetOverviewProps {
   devices: DeviceRecord[];
@@ -54,7 +55,7 @@ export function FleetOverview({
             <Layers className="w-4 h-4 text-cyan-400" /> Multi-Device Fleet Control
           </h2>
           <p className="text-xs text-gray-400 mt-1">
-            Run multiple connected iPhones in parallel and rotate multiple TikTok &amp; Instagram accounts per device.
+            Run multiple connected iPhones in parallel and rotate multiple TikTok, Instagram &amp; YouTube accounts per device.
           </p>
         </div>
         <button
@@ -148,11 +149,14 @@ export function FleetOverview({
                   onChange={(e) => onSwitchAccount(dev.device_id, e.target.value)}
                   className="bg-gray-950 border border-gray-700 text-xs text-cyan-300 rounded-lg px-2 py-1 flex-1 font-mono outline-none"
                 >
-                  {dev.accounts.map((a) => (
-                    <option key={a.account_id} value={a.account_id}>
-                      [{a.platform === 'instagram' ? 'IG' : 'TT'}] @{a.handle} ({a.today_usage?.videos_watched ?? 0}/{a.daily_limits?.max_daily_videos ?? 150})
-                    </option>
-                  ))}
+                  {dev.accounts.map((a) => {
+                    const meta = getPlatformMeta(a.platform);
+                    return (
+                      <option key={a.account_id} value={a.account_id}>
+                        [{meta.badge}] @{a.handle} ({a.today_usage?.videos_watched ?? 0}/{a.daily_limits?.max_daily_videos ?? meta.defaultMaxVideos})
+                      </option>
+                    );
+                  })}
                 </select>
                 <span
                   className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${

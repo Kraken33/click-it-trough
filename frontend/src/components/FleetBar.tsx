@@ -1,5 +1,6 @@
 import { LayoutGrid, Play, RefreshCw, Smartphone, Square } from 'lucide-react';
 import type { DeviceRecord } from '../types';
+import { getPlatformMeta } from '../utils/platform';
 
 interface FleetBarProps {
   devices: DeviceRecord[];
@@ -61,7 +62,7 @@ export function FleetBar({
           const isRunning = dev.session?.state === 'RUNNING' || dev.batch?.active;
           const activeAcct = dev.accounts.find((a) => a.account_id === dev.active_account_id);
           const handleLabel = activeAcct ? `@${activeAcct.handle}` : '';
-          const acctPlatform = activeAcct?.platform === 'instagram' ? 'IG' : 'TT';
+          const acctPlatform = getPlatformMeta(activeAcct?.platform).badge;
 
           return (
             <button

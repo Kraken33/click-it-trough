@@ -288,6 +288,37 @@ platforms:
     follow:
       follows_per_session_min: 1
       follows_per_session_max: 2
+  youtube:
+    bundle_id: com.google.ios.youtube
+    coords:
+      shorts_tab_x: 0.3
+      shorts_tab_y: 0.938
+      profile_tab_x: 0.893
+      profile_tab_y: 0.938
+      search_icon_x: 0.812
+      search_icon_y: 0.075
+    safety:
+      max_daily_videos: 120
+      max_daily_likes: 25
+      max_daily_favorites: 0
+      max_daily_follows: 10
+    probabilities:
+      like_base_min: 0.04
+      like_base_max: 0.12
+      like_base: 0.08
+      like_niche_min: 0.28
+      like_niche_max: 0.45
+      like_niche: 0.35
+      favorite_base_min: 0.0
+      favorite_base_max: 0.0
+      favorite_base: 0.0
+      favorite_niche_min: 0.0
+      favorite_niche_max: 0.0
+      favorite_niche: 0.0
+    follow:
+      follows_per_session_min: 1
+      follows_per_session_max: 2
+      watch_profile_videos: false
 failure_reporting:
   enabled: true
   reports_dir: logs/failures
@@ -300,6 +331,7 @@ visual_verification:
   platform_scope:
   - instagram
   - tiktok
+  - youtube
   mode: shadow
   confidence_threshold: 0.75
   verify_every_video: true

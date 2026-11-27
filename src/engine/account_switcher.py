@@ -99,8 +99,9 @@ class AccountSwitcher:
 
         best_fuzzy: Optional[Tuple[float, float, float]] = None
 
+        min_y = float(getattr(self.driver, "account_sheet_min_y", 0.25))
         for text, cx, cy, _bw, _bh in observations:
-            if cy <= 0.25:
+            if cy <= min_y:
                 continue
             raw_tokens = re.findall(r"@?[A-Za-z0-9_.]{2,36}", text)
             for tok in raw_tokens:

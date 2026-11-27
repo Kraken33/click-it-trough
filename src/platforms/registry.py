@@ -3,6 +3,7 @@ from typing import Any, Dict, List, Optional
 from .base import (
     PLATFORM_INSTAGRAM,
     PLATFORM_TIKTOK,
+    PLATFORM_YOUTUBE,
     SUPPORTED_PLATFORMS,
     PlatformCoords,
     PlatformDriver,
@@ -11,10 +12,12 @@ from .base import (
 )
 from .instagram import InstagramDriver
 from .tiktok import TikTokDriver
+from .youtube import YouTubeDriver
 
 _DRIVERS: Dict[str, PlatformDriver] = {
     PLATFORM_TIKTOK: TikTokDriver(),
     PLATFORM_INSTAGRAM: InstagramDriver(),
+    PLATFORM_YOUTUBE: YouTubeDriver(),
 }
 
 

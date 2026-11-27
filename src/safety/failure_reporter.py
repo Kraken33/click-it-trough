@@ -46,6 +46,8 @@ def _generate_hints(
     detector_file = (
         "src/platforms/instagram/detector.py"
         if platform == "instagram"
+        else "src/platforms/youtube/detector.py"
+        if platform == "youtube"
         else "src/vision/detector.py"
     )
     obs_count = len(ocr_observations)

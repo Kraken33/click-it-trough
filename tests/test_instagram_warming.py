@@ -64,7 +64,7 @@ class TestPlatformRegistryAndConfig(unittest.TestCase):
         self.assertEqual(get_default_bundle_id("tiktok"), "com.zhiliaoapp.musically")
 
         metas = list_platforms()
-        self.assertEqual([m["id"] for m in metas], ["tiktok", "instagram"])
+        self.assertEqual([m["id"] for m in metas], ["tiktok", "instagram", "youtube"])
         ig_meta = metas[1]
         self.assertEqual(ig_meta["feed_label"], "Reels")
         self.assertEqual(ig_meta["default_limits"]["max_daily_videos"], 120)
@@ -1203,7 +1203,7 @@ class TestMultiPlatformDBSchedulerAndWebAPI(unittest.TestCase):
         client = TestClient(self.app)
 
         plats = client.get("/api/platforms").json()["platforms"]
-        self.assertEqual([p["id"] for p in plats], ["tiktok", "instagram"])
+        self.assertEqual([p["id"] for p in plats], ["tiktok", "instagram", "youtube"])
 
         res_create = client.post(
             "/api/devices/default/accounts",
