@@ -1,0 +1,81 @@
+from ..base import PLATFORM_THREADS, PlatformCoords, PlatformProfile
+
+THREADS_DEFAULT_OVERRIDES = {
+    "safety": {
+        "max_daily_videos": 120,
+        "max_daily_likes": 25,
+        "max_daily_favorites": 0,
+        "max_daily_follows": 10,
+    },
+    "probabilities": {
+        "like_base_min": 0.05,
+        "like_base_max": 0.14,
+        "like_base": 0.09,
+        "like_niche_min": 0.28,
+        "like_niche_max": 0.45,
+        "like_niche": 0.35,
+        # Save/Bookmark & Repost disabled initially on Threads
+        "favorite_base_min": 0.0,
+        "favorite_base_max": 0.0,
+        "favorite_base": 0.0,
+        "favorite_niche_min": 0.0,
+        "favorite_niche_max": 0.0,
+        "favorite_niche": 0.0,
+        "comment_drawer_base_min": 0.04,
+        "comment_drawer_base_max": 0.10,
+        "comment_drawer_view_base": 0.06,
+        "comment_drawer_niche_min": 0.12,
+        "comment_drawer_niche_max": 0.25,
+        "comment_drawer_view_niche": 0.18,
+    },
+    "follow": {
+        "follows_per_session_min": 1,
+        "follows_per_session_max": 2,
+        "watch_profile_videos": False,
+    },
+}
+
+# Calibrated against live iPhone Threads iOS (414x896 pt / 1242x2688 px)
+THREADS_COORDS = PlatformCoords(
+    heart_x_range=(0.155, 0.180),
+    heart_y_range=(0.445, 0.465),
+    comments_x_range=(0.295, 0.320),
+    comments_y_range=(0.445, 0.465),
+    bookmark_x_range=(0.640, 0.665),
+    bookmark_y_range=(0.445, 0.465),
+    more_x_range=(0.910, 0.955),
+    more_y_range=(0.130, 0.155),
+    home_tab=(0.138, 0.938),
+    explore_tab=(0.932, 0.074),
+    reels_tab=(0.138, 0.938),
+    profile_tab=(0.862, 0.938),
+    author_handle_x_range=(0.18, 0.36),
+    author_handle_y_range=(0.21, 0.24),
+    profile_first_video_x_range=(0.25, 0.65),
+    profile_first_video_y_range=(0.44, 0.55),
+    follow_btn_x_range=(0.10, 0.25),
+    follow_btn_y_range=(0.42, 0.46),
+    comment_backdrop_x_range=(0.40, 0.60),
+    comment_backdrop_y_range=(0.12, 0.20),
+    comment_close_x_range=(0.04, 0.14),
+    comment_close_y_range=(0.065, 0.085),
+    back_chevron_x_range=(0.04, 0.13),
+    back_chevron_y_range=(0.065, 0.085),
+    search_icon_x_range=(0.910, 0.955),
+    search_icon_y_range=(0.062, 0.086),
+)
+
+THREADS_PROFILE = PlatformProfile(
+    platform_id=PLATFORM_THREADS,
+    display_name="Threads",
+    feed_label="For You",
+    bundle_id="com.burbn.barcelona",
+    save_via_more_sheet=False,
+    swipe_left_opens_profile=False,
+    search_from_bottom_bar=False,
+    follow_button_color="white",
+    coords=THREADS_COORDS,
+    default_config_overrides=THREADS_DEFAULT_OVERRIDES,
+    save_action_label="Save",
+    follow_action_label="Follow",
+)

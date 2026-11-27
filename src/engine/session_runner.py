@@ -96,6 +96,8 @@ class SessionRunner:
             resolved_platform = "instagram"
         elif dev_cfg.get("bundle_id") == "com.google.ios.youtube":
             resolved_platform = "youtube"
+        elif dev_cfg.get("bundle_id") == "com.burbn.barcelona":
+            resolved_platform = "threads"
         else:
             resolved_platform = "tiktok"
 
@@ -213,7 +215,7 @@ class SessionRunner:
             return
         scope = [
             normalize_platform(p)
-            for p in (vv_cfg.get("platform_scope") or ["instagram", "tiktok", "youtube"])
+            for p in (vv_cfg.get("platform_scope") or ["instagram", "tiktok", "youtube", "threads"])
         ]
         if hasattr(self.detector, "configure_visual_verification"):
             if self.platform in scope:
@@ -553,6 +555,10 @@ class SessionRunner:
         Taps comment icon and uses OCR to verify that the comment drawer/sheet
         is actually open on screen. If keyboard/input accidentally opened, dismisses keyboard.
         """
+        driver_open = self.driver.open_comments(self)
+        if isinstance(driver_open, bool):
+            return driver_open
+
         w, h = self.gesture.screen_width, self.gesture.screen_height
 
         def _tap_comment_at(tx: Optional[float] = None, ty: Optional[float] = None) -> bool:
@@ -657,6 +663,10 @@ class SessionRunner:
         Closes the comment drawer and uses fresh OCR screenshots to verify that
         the comment drawer/input is closed and we are back on the video player.
         """
+        driver_close = self.driver.close_comments(self)
+        if isinstance(driver_close, bool):
+            return driver_close
+
         w, h = self.gesture.screen_width, self.gesture.screen_height
         last_screen = None
         for attempt in range(1, max_retries + 1):
@@ -1695,39 +1705,43 @@ class SessionRunner:
 
             today_likes = usage.get("likes_count", 0) + self.stats.likes_count
             if random.random() < like_threshold and today_likes < safety_cfg.get("max_daily_likes", 35):
-                pre_like_img = None
-                if self._is_visual_check_enabled("verify_every_action"):
-                    try:
-                        pre_like_img = self.device_manager.get_screen()
-                    except Exception:
-                        pre_like_img = None
-                dt_min = float(probs.get("double_tap_ratio_min", probs.get("double_tap_ratio", 0.70)))
-                dt_max = float(probs.get("double_tap_ratio_max", probs.get("double_tap_ratio", 0.85)))
-                dt_threshold = random.uniform(min(dt_min, dt_max), max(dt_min, dt_max))
-
-                if random.random() < dt_threshold:
-                    self._broadcast_status("Double-tapping video (Like ❤️)")
-                    self.gesture.double_tap_like()
+                driver_like = self.driver.perform_like(self)
+                if isinstance(driver_like, bool):
+                    did_like = driver_like
                 else:
-                    self._broadcast_status("Tapping heart icon (Like ❤️)")
-                    self.gesture.tap_heart_icon()
-                self.stats.likes_count += 1
-                did_like = True
+                    pre_like_img = None
+                    if self._is_visual_check_enabled("verify_every_action"):
+                        try:
+                            pre_like_img = self.device_manager.get_screen()
+                        except Exception:
+                            pre_like_img = None
+                    dt_min = float(probs.get("double_tap_ratio_min", probs.get("double_tap_ratio", 0.70)))
+                    dt_max = float(probs.get("double_tap_ratio_max", probs.get("double_tap_ratio", 0.85)))
+                    dt_threshold = random.uniform(min(dt_min, dt_max), max(dt_min, dt_max))
 
-                pause_min = float(probs.get("post_action_pause_min_sec", 0.6))
-                pause_max = float(probs.get("post_action_pause_max_sec", 1.4))
-                time.sleep(random.uniform(min(pause_min, pause_max), max(pause_min, pause_max)))
-                if self._is_visual_check_enabled("verify_every_action") and getattr(self.detector, "action_verifier", None) is not None:
-                    try:
-                        post_like_img = self._fresh_screen_img()
-                        if post_like_img is not None:
-                            act_res = self.detector.action_verifier.verify_like(pre_like_img, post_like_img)
-                            if getattr(self.detector, "visual_tracker", None) is not None:
-                                self.detector.visual_tracker.record_action_check(act_res)
-                            if not act_res.passed:
-                                logger.info(f"[VisualAction] like check inconclusive/failed: {act_res.details}")
-                    except Exception as va_err:
-                        logger.debug(f"Visual like check error: {va_err}")
+                    if random.random() < dt_threshold:
+                        self._broadcast_status("Double-tapping video (Like ❤️)")
+                        self.gesture.double_tap_like()
+                    else:
+                        self._broadcast_status("Tapping heart icon (Like ❤️)")
+                        self.gesture.tap_heart_icon()
+                    self.stats.likes_count += 1
+                    did_like = True
+
+                    pause_min = float(probs.get("post_action_pause_min_sec", 0.6))
+                    pause_max = float(probs.get("post_action_pause_max_sec", 1.4))
+                    time.sleep(random.uniform(min(pause_min, pause_max), max(pause_min, pause_max)))
+                    if self._is_visual_check_enabled("verify_every_action") and getattr(self.detector, "action_verifier", None) is not None:
+                        try:
+                            post_like_img = self._fresh_screen_img()
+                            if post_like_img is not None:
+                                act_res = self.detector.action_verifier.verify_like(pre_like_img, post_like_img)
+                                if getattr(self.detector, "visual_tracker", None) is not None:
+                                    self.detector.visual_tracker.record_action_check(act_res)
+                                if not act_res.passed:
+                                    logger.info(f"[VisualAction] like check inconclusive/failed: {act_res.details}")
+                        except Exception as va_err:
+                            logger.debug(f"Visual like check error: {va_err}")
 
             # Bookmark / Favorite
             if use_niche_probs:
@@ -1766,9 +1780,18 @@ class SessionRunner:
                     comm_read_max = float(probs.get("comment_read_max_seconds", 6.5))
                     read_time = random.uniform(min(comm_read_min, comm_read_max), max(comm_read_min, comm_read_max))
                     comm_start = time.time()
+                    did_reply_scroll = False
                     while time.time() - comm_start < read_time:
                         if self._stop_event.is_set():
                             break
+                        if (
+                            self.platform == "threads"
+                            and not did_reply_scroll
+                            and read_time >= 3.5
+                            and (time.time() - comm_start) >= (read_time * 0.45)
+                        ):
+                            did_reply_scroll = True
+                            self.gesture.swipe_next_video()
                         time.sleep(0.2)
                     closed = self.close_comments_verified()
                     # Post-interaction guard: dismiss any lingering sheet safely

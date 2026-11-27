@@ -15,12 +15,13 @@ export interface PlatformMeta {
   submitButtonClasses: string;
 }
 
-export const ALL_PLATFORMS: Platform[] = ['tiktok', 'instagram', 'youtube'];
+export const ALL_PLATFORMS: Platform[] = ['tiktok', 'instagram', 'youtube', 'threads'];
 
 export function normalizePlatform(value?: string | null): Platform {
   const cleaned = (value || '').trim().toLowerCase();
   if (cleaned === 'instagram' || cleaned === 'ig') return 'instagram';
   if (cleaned === 'youtube' || cleaned === 'yt' || cleaned === 'shorts') return 'youtube';
+  if (cleaned === 'threads' || cleaned === 'th' || cleaned === 'barcelona') return 'threads';
   return 'tiktok';
 }
 
@@ -66,6 +67,20 @@ export const PLATFORM_META: Record<Platform, PlatformMeta> = {
     selectedPillClasses: 'bg-red-500/15 border-red-500/40 text-white',
     filterActiveClasses: 'bg-red-500/20 text-red-300 border-red-500/40',
     submitButtonClasses: 'bg-red-600 hover:bg-red-500',
+  },
+  threads: {
+    id: 'threads',
+    label: 'Threads',
+    badge: 'TH',
+    feedLabel: 'For You',
+    defaultMaxVideos: 120,
+    handlePlaceholder: '@threads_handle',
+    defaultTemplateLabel: 'Threads defaults template',
+    badgeClasses: 'bg-zinc-200/15 text-zinc-100 border-zinc-400/35',
+    headerBadgeClasses: 'bg-zinc-200/15 text-zinc-100 border-zinc-400/35',
+    selectedPillClasses: 'bg-zinc-200/15 border-zinc-400/45 text-white',
+    filterActiveClasses: 'bg-zinc-200/20 text-zinc-100 border-zinc-400/45',
+    submitButtonClasses: 'bg-zinc-700 hover:bg-zinc-600',
   },
 };
 

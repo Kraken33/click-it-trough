@@ -89,10 +89,8 @@ export function FleetBar({
               )}
               {activeAcct && (
                 <span
-                  className={`px-1 py-0.2 rounded text-[9px] font-bold ${
-                    acctPlatform === 'IG'
-                      ? 'bg-fuchsia-500/20 text-fuchsia-300'
-                      : 'bg-pink-500/20 text-pink-300'
+                  className={`px-1 py-0.2 rounded text-[9px] font-bold border ${
+                    getPlatformMeta(activeAcct.platform).badgeClasses
                   }`}
                 >
                   {acctPlatform}

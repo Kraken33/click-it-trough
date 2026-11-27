@@ -1,5 +1,6 @@
 from .base import (
     PLATFORM_INSTAGRAM,
+    PLATFORM_THREADS,
     PLATFORM_TIKTOK,
     PLATFORM_YOUTUBE,
     SUPPORTED_PLATFORMS,
@@ -22,6 +23,13 @@ from .registry import (
     list_platforms,
     resolve_platform_coords,
 )
+from .threads import (
+    THREADS_COORDS,
+    THREADS_DEFAULT_OVERRIDES,
+    THREADS_PROFILE,
+    ThreadsDriver,
+    ThreadsScreenDetector,
+)
 from .tiktok import TIKTOK_COORDS, TIKTOK_PROFILE, TikTokDriver
 from .youtube import (
     YOUTUBE_COORDS,
@@ -33,6 +41,7 @@ from .youtube import (
 
 __all__ = [
     "PLATFORM_INSTAGRAM",
+    "PLATFORM_THREADS",
     "PLATFORM_TIKTOK",
     "PLATFORM_YOUTUBE",
     "SUPPORTED_PLATFORMS",
@@ -58,4 +67,9 @@ __all__ = [
     "YOUTUBE_COORDS",
     "YOUTUBE_DEFAULT_OVERRIDES",
     "YOUTUBE_PROFILE",
+    "ThreadsDriver",
+    "ThreadsScreenDetector",
+    "THREADS_COORDS",
+    "THREADS_DEFAULT_OVERRIDES",
+    "THREADS_PROFILE",
 ]

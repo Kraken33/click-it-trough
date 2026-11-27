@@ -19,6 +19,10 @@ from src.platforms.instagram.visual_signatures import (
     DEFAULT_IG_TEMPLATES_DIR,
     build_instagram_visual_verifier,
 )
+from src.platforms.threads.visual_signatures import (
+    DEFAULT_THREADS_TEMPLATES_DIR,
+    build_threads_visual_verifier,
+)
 from src.platforms.youtube.visual_signatures import (
     DEFAULT_YT_TEMPLATES_DIR,
     build_youtube_visual_verifier,
@@ -26,6 +30,26 @@ from src.platforms.youtube.visual_signatures import (
 from src.vision.visual_verifier import draw_visual_probes_overlay
 
 TEMPLATE_SIZE = (28, 28)
+
+THREADS_SCREEN_CAPTURE_SPECS: Dict[str, Dict[str, Tuple[float, float, float, float]]] = {
+    "feed": {
+        "threads_logo_top.png": (0.345, 0.052, 0.412, 0.092),
+        "search_icon_top.png": (0.896, 0.054, 0.968, 0.094),
+        "heart_outline.png": (0.145, 0.440, 0.193, 0.468),
+        "comment_outline.png": (0.282, 0.440, 0.330, 0.468),
+        "avatar_plus.png": (0.082, 0.232, 0.130, 0.260),
+        "tab_home_active.png": (0.104, 0.916, 0.172, 0.954),
+    },
+    "feed_scrolled": {
+        "floating_compose_fab.png": (0.822, 0.878, 0.968, 0.956),
+    },
+    "thread_detail": {
+        "back_chevron.png": (0.038, 0.058, 0.088, 0.090),
+    },
+    "search": {
+        "tab_search_active.png": (0.042, 0.056, 0.088, 0.092),
+    },
+}
 
 YT_SCREEN_CAPTURE_SPECS: Dict[str, Dict[str, Tuple[float, float, float, float]]] = {
     "shorts_feed": {
@@ -134,7 +158,13 @@ def bootstrap_templates(templates_dir: str = DEFAULT_IG_TEMPLATES_DIR) -> int:
 
 
 def capture_from_device(wda_url: str, screen_kind: str, templates_dir: str, platform: str = "instagram") -> int:
-    specs_map = YT_SCREEN_CAPTURE_SPECS if platform == "youtube" else SCREEN_CAPTURE_SPECS
+    specs_map = (
+        YT_SCREEN_CAPTURE_SPECS
+        if platform == "youtube"
+        else THREADS_SCREEN_CAPTURE_SPECS
+        if platform == "threads"
+        else SCREEN_CAPTURE_SPECS
+    )
     if screen_kind not in specs_map:
         raise ValueError(f"Unsupported screen '{screen_kind}' for {platform}. Choose from: {', '.join(specs_map)}")
     from src.bridge.wda_client import WDAClient
@@ -157,6 +187,8 @@ def verify_image(image_path: str, templates_dir: str, debug_out: str = "", platf
     verifier = (
         build_youtube_visual_verifier(templates_dir=templates_dir)
         if platform == "youtube"
+        else build_threads_visual_verifier(templates_dir=templates_dir)
+        if platform == "threads"
         else build_instagram_visual_verifier(templates_dir=templates_dir)
     )
     with Image.open(image_path) as im:
@@ -172,8 +204,8 @@ def verify_image(image_path: str, templates_dir: str, debug_out: str = "", platf
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Bootstrap and verify Instagram/YouTube visual ROI templates.")
-    parser.add_argument("--platform", default="instagram", choices=["instagram", "youtube"])
+    parser = argparse.ArgumentParser(description="Bootstrap and verify Instagram/YouTube/Threads visual ROI templates.")
+    parser.add_argument("--platform", default="instagram", choices=["instagram", "youtube", "threads"])
     parser.add_argument("--templates-dir", default="")
     parser.add_argument("--bootstrap", action="store_true", help="Bootstrap templates from logs/ screenshots.")
     parser.add_argument("--from-device", default="", help="WDA base URL to capture live templates from.")
@@ -183,7 +215,11 @@ def main() -> int:
     args = parser.parse_args()
 
     templates_dir = args.templates_dir or (
-        DEFAULT_YT_TEMPLATES_DIR if args.platform == "youtube" else DEFAULT_IG_TEMPLATES_DIR
+        DEFAULT_YT_TEMPLATES_DIR
+        if args.platform == "youtube"
+        else DEFAULT_THREADS_TEMPLATES_DIR
+        if args.platform == "threads"
+        else DEFAULT_IG_TEMPLATES_DIR
     )
 
     if args.bootstrap:

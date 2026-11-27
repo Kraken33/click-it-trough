@@ -268,6 +268,7 @@ export function AccountManager({
             <option value="tiktok">TikTok</option>
             <option value="instagram">Instagram</option>
             <option value="youtube">YouTube Shorts</option>
+            <option value="threads">Threads</option>
           </select>
           <input
             type="text"

@@ -106,9 +106,8 @@ class BiometricGestureEngine:
         velocity: Optional[float] = None,
     ) -> bool:
         """
-        Performs an organic upward swipe to transition to the next TikTok video.
-        Uses native pressAndDragWithVelocity with zero touch-down pause and high flick
-        velocity (2800-3500 pt/s) to ensure 100% stable pagination on TikTok's feed.
+        Performs an organic upward swipe to transition to the next video,
+        or a smooth controlled scroll drag when platform == 'threads'.
         """
         hand = (handedness or self.handedness).lower()
         w, h = self.screen_width, self.screen_height
@@ -122,6 +121,24 @@ class BiometricGestureEngine:
             # Right-hand safe corridor: 68% to 76% width
             start_x = w * random.uniform(0.68, 0.76)
             end_x = start_x - random.uniform(6, 14)
+
+        if self.platform == "threads":
+            start_y = h * random.uniform(0.68, 0.76)
+            end_y = h * random.uniform(0.24, 0.34)
+            scroll_velocity = velocity or random.uniform(1150.0, 1500.0)
+            if self.client.press_and_drag_with_velocity(
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+                velocity=scroll_velocity,
+                press_duration=0.0,
+                hold_duration=0.0,
+            ):
+                return True
+            if self.client.drag_from_to(start_x, start_y, end_x, end_y, duration_sec=0.15):
+                return True
+            return self.client.swipe(direction="up", x=start_x, y=start_y, velocity=scroll_velocity)
 
         # Start position: Lower area (68% - 76%)
         start_y = h * random.uniform(0.68, 0.76)
@@ -145,7 +162,7 @@ class BiometricGestureEngine:
         return True
 
     def swipe_previous_video(self, velocity: Optional[float] = None) -> bool:
-        """Performs an organic downward swipe to return to the previous video."""
+        """Performs an organic downward swipe to return to the previous video (or gentle scroll up on Threads)."""
         w, h = self.screen_width, self.screen_height
         hand = self.handedness.lower()
         if hand == "left":
@@ -154,6 +171,24 @@ class BiometricGestureEngine:
         else:
             start_x = w * random.uniform(0.68, 0.76)
             end_x = start_x + random.uniform(6, 14)
+
+        if self.platform == "threads":
+            start_y = h * random.uniform(0.28, 0.36)
+            end_y = h * random.uniform(0.68, 0.76)
+            scroll_velocity = velocity or random.uniform(1100.0, 1450.0)
+            if self.client.press_and_drag_with_velocity(
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+                velocity=scroll_velocity,
+                press_duration=0.0,
+                hold_duration=0.0,
+            ):
+                return True
+            if self.client.drag_from_to(start_x, start_y, end_x, end_y, duration_sec=0.15):
+                return True
+            return self.client.swipe(direction="down", x=start_x, y=start_y, velocity=scroll_velocity)
 
         start_y = h * random.uniform(0.16, 0.22)
         end_y = h * random.uniform(0.70, 0.76)
@@ -171,6 +206,28 @@ class BiometricGestureEngine:
         if not success:
             return self.client.swipe(direction="down", x=start_x, y=start_y, velocity=fling_velocity)
         return True
+
+    def reveal_bottom_bar(self) -> bool:
+        """
+        Gentle downward thumb drag to reveal auto-hiding top/bottom navigation bars (Threads)
+        without triggering pull-to-refresh.
+        """
+        w, h = self.screen_width, self.screen_height
+        hand = self.handedness.lower()
+        x = w * (0.28 if hand == "left" else 0.72)
+        start_y = h * 0.34
+        end_y = h * 0.52
+        if self.client.press_and_drag_with_velocity(
+            x,
+            start_y,
+            x,
+            end_y,
+            velocity=950.0,
+            press_duration=0.0,
+            hold_duration=0.0,
+        ):
+            return True
+        return self.client.drag_from_to(x, start_y, x, end_y, duration_sec=0.15)
 
     def micro_flick(self) -> bool:
         """Simulates an accidental small thumb twitch or partial scroll."""

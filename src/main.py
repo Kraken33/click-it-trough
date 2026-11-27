@@ -136,7 +136,7 @@ def serve(
 @app.command()
 def test_touch(
     config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
-    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok, instagram, or youtube)"),
+    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok, instagram, youtube, or threads)"),
 ):
     """
     Tests biometric Bézier curve gestures and double-tap like on the connected iPhone.
@@ -173,7 +173,7 @@ def warm(
     config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
     device: Optional[str] = typer.Option(None, "--device", "-d", help="Target device UDID"),
     account: Optional[str] = typer.Option(None, "--account", "-a", help="Target @handle on device"),
-    platform: Optional[str] = typer.Option(None, "--platform", "-p", help="Target platform (tiktok, instagram, or youtube)"),
+    platform: Optional[str] = typer.Option(None, "--platform", "-p", help="Target platform (tiktok, instagram, youtube, or threads)"),
 ):
     """
     Runs a headless TikTok or Instagram warming session directly from the terminal.
@@ -280,7 +280,7 @@ def warm(
 def test_screen(
     config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
     recover: bool = typer.Option(False, "--recover", "-r", help="Automatically attempt recovery to feed"),
-    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok, instagram, or youtube)"),
+    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok, instagram, youtube, or threads)"),
 ):
     """
     Analyzes the current iPhone screen: detects interface type (feed, likes list, comments,
@@ -336,7 +336,7 @@ def test_screen(
 @app.command()
 def recover_now(
     config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
-    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok, instagram, or youtube)"),
+    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok, instagram, youtube, or threads)"),
 ):
     """
     Executes immediate recovery from any screen/interface back to the clean TikTok FYP or Instagram Reels feed.

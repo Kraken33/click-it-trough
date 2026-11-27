@@ -5,7 +5,13 @@ from typing import Any, Dict, List, Optional, Tuple
 PLATFORM_TIKTOK = "tiktok"
 PLATFORM_INSTAGRAM = "instagram"
 PLATFORM_YOUTUBE = "youtube"
-SUPPORTED_PLATFORMS: Tuple[str, ...] = (PLATFORM_TIKTOK, PLATFORM_INSTAGRAM, PLATFORM_YOUTUBE)
+PLATFORM_THREADS = "threads"
+SUPPORTED_PLATFORMS: Tuple[str, ...] = (
+    PLATFORM_TIKTOK,
+    PLATFORM_INSTAGRAM,
+    PLATFORM_YOUTUBE,
+    PLATFORM_THREADS,
+)
 
 
 def normalize_platform(value: Optional[str]) -> str:
@@ -15,6 +21,8 @@ def normalize_platform(value: Optional[str]) -> str:
         return PLATFORM_INSTAGRAM
     if cleaned in ("youtube", "yt", "shorts", "youtube_shorts", "youtube-shorts"):
         return PLATFORM_YOUTUBE
+    if cleaned in ("threads", "th", "barcelona", "meta_threads", "meta-threads"):
+        return PLATFORM_THREADS
     return PLATFORM_TIKTOK
 
 
@@ -158,6 +166,18 @@ class PlatformDriver(ABC):
         Return True/False if handled directly (e.g. YouTube inline Subscribe),
         or None to fall back to SessionRunner's profile-visit follow flow.
         """
+        return None
+
+    def perform_like(self, runner: Any) -> Optional[bool]:
+        """Optional platform-specific like override (e.g. Threads inline heart tap)."""
+        return None
+
+    def open_comments(self, runner: Any) -> Optional[bool]:
+        """Optional platform-specific comment/thread-detail open override."""
+        return None
+
+    def close_comments(self, runner: Any) -> Optional[bool]:
+        """Optional platform-specific comment/thread-detail close override."""
         return None
 
     @abstractmethod

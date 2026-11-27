@@ -55,7 +55,7 @@ export function FleetOverview({
             <Layers className="w-4 h-4 text-cyan-400" /> Multi-Device Fleet Control
           </h2>
           <p className="text-xs text-gray-400 mt-1">
-            Run multiple connected iPhones in parallel and rotate multiple TikTok, Instagram &amp; YouTube accounts per device.
+            Run multiple connected iPhones in parallel and rotate multiple TikTok, Instagram, YouTube &amp; Threads accounts per device.
           </p>
         </div>
         <button

@@ -94,7 +94,15 @@ class NicheExpander:
 
         profile = get_platform_profile(platform)
         platform_label = "Instagram Reels" if profile.platform_id == "instagram" else profile.display_name
-        search_surface = "Instagram Explore / Reels search bar" if profile.platform_id == "instagram" else "TikTok search bar"
+        search_surface = (
+            "Instagram Explore / Reels search bar"
+            if profile.platform_id == "instagram"
+            else "YouTube Shorts search bar"
+            if profile.platform_id == "youtube"
+            else "Threads search bar"
+            if profile.platform_id == "threads"
+            else "TikTok search bar"
+        )
         feed_name = profile.feed_label
 
         curated = self.format_interactions_for_context(interactions)
