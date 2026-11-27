@@ -8,10 +8,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..bridge.device_discovery import DeviceDiscovery, WDALauncher
 from ..bridge.device_manager import DeviceManager
+from ..platforms.base import normalize_platform
+from ..platforms.registry import get_driver
 from ..storage.session_db import SessionDatabase
 from .account_switcher import AccountSwitcher
 from .scheduler import DeviceScheduler
 from .session_runner import SessionRunner, SessionState
+from .warming_strategy import WarmingStrategyResolver
 
 logger = logging.getLogger(__name__)
 
@@ -122,8 +125,18 @@ class FleetManager:
                 "data": stats_dict,
             })
 
+        def on_failure_report(report: Dict[str, Any]):
+            self._emit_event({
+                "type": "failure_report",
+                "device_id": device_id,
+                "account_id": report.get("account_id", ""),
+                "data": report,
+            })
+
         if use_injected_defaults and self._default_runner is not None:
             runner = self._default_runner
+            if getattr(runner, "failure_reporter", None) is not None and runner.failure_reporter.on_failure is None:
+                runner.failure_reporter.on_failure = on_failure_report
         else:
             dev_cfg = copy.deepcopy(self.base_config)
             dev_cfg.setdefault("device", {})
@@ -137,8 +150,18 @@ class FleetManager:
 
             active_acct_id = dev.get("active_account_id") or "default"
             active_acct = self.db.get_account(active_acct_id) if active_acct_id else None
+            active_platform = normalize_platform(active_acct.get("platform") if active_acct else dev.get("platform"))
             if active_acct:
-                dev_cfg = deep_merge(dev_cfg, active_acct.get("config_overrides") or {})
+                dev_cfg = self.get_effective_config(active_acct_id, device_id=device_id)
+            else:
+                dev_cfg.setdefault("device", {})
+                dev_cfg["device"]["platform"] = active_platform
+            dev_cfg.setdefault("device", {})
+            dev_cfg["device"]["wda_url"] = wda_url
+            if dev.get("screen_width"):
+                dev_cfg["device"]["screen_width"] = dev["screen_width"]
+            if dev.get("screen_height"):
+                dev_cfg["device"]["screen_height"] = dev["screen_height"]
 
             runner = SessionRunner(
                 config=dev_cfg,
@@ -148,8 +171,11 @@ class FleetManager:
                 device_id=device_id,
                 account_id=active_acct_id,
                 account_handle=active_acct["handle"] if active_acct else "",
+                platform=active_platform,
+                on_failure_report=on_failure_report,
             )
 
+        switcher_platform = getattr(runner, "platform", "tiktok")
         switcher = AccountSwitcher(
             device_manager=dm,
             gesture=runner.gesture,
@@ -157,6 +183,8 @@ class FleetManager:
             detector=runner.detector,
             ensure_app_open_fn=runner.ensure_app_open,
             recover_to_feed_fn=runner.recover_to_feed,
+            platform=switcher_platform,
+            failure_reporter=getattr(runner, "_report_failure", None),
         )
         scheduler = DeviceScheduler(device_id=device_id, fleet_manager=self, db=self.db)
         return DeviceWorker(
@@ -231,16 +259,87 @@ class FleetManager:
             except Exception:
                 pass
 
-    def get_effective_config(self, account_id: Optional[str]) -> Dict[str, Any]:
+    def get_effective_config(
+        self, account_id: Optional[str], device_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        acct = self.db.get_account(account_id) if account_id else None
+        platform = normalize_platform(acct.get("platform") if acct else None)
+        driver = get_driver(platform)
+
+        eff = copy.deepcopy(self.base_config)
+        if driver.profile.default_config_overrides:
+            eff = deep_merge(eff, driver.profile.default_config_overrides)
+
+        yaml_plat_cfg = (self.base_config.get("platforms") or {}).get(platform)
+        if isinstance(yaml_plat_cfg, dict):
+            plat_subsections: Dict[str, Any] = {}
+            for key in ("safety", "probabilities", "follow", "warming", "dwell_time", "niche", "scheduler"):
+                if isinstance(yaml_plat_cfg.get(key), dict):
+                    plat_subsections[key] = yaml_plat_cfg[key]
+            if plat_subsections:
+                eff = deep_merge(eff, plat_subsections)
+
+        acct_overrides = (acct.get("config_overrides") or {}) if acct else {}
+        eff = deep_merge(eff, acct_overrides)
+
+        eff.setdefault("device", {})
+        eff["device"]["platform"] = platform
+
+        # Resolve bundle_id without letting TikTok device.bundle_id clobber Instagram
+        explicit_bundle = (acct_overrides.get("device") or {}).get("bundle_id") if isinstance(acct_overrides.get("device"), dict) else None
+        yaml_bundle = yaml_plat_cfg.get("bundle_id") if isinstance(yaml_plat_cfg, dict) else None
+        dev_rec = self.db.get_device(device_id or (acct.get("device_id") if acct else "")) if (device_id or (acct and acct.get("device_id"))) else None
+
+        if explicit_bundle:
+            eff["device"]["bundle_id"] = explicit_bundle
+        elif yaml_bundle:
+            eff["device"]["bundle_id"] = yaml_bundle
+        elif platform == "tiktok" and dev_rec and dev_rec.get("bundle_id"):
+            eff["device"]["bundle_id"] = dev_rec["bundle_id"]
+        else:
+            eff["device"]["bundle_id"] = driver.profile.bundle_id
+
+        if isinstance(yaml_plat_cfg, dict) and isinstance(yaml_plat_cfg.get("coords"), dict):
+            eff["device"]["platform_coords"] = copy.deepcopy(yaml_plat_cfg["coords"])
+
+        return eff
+
+    def sync_worker_for_account(self, device_id: str, account_id: Optional[str]) -> DeviceWorker:
+        """
+        Aligns an idle device worker (runner, detector, gesture geometry, switcher)
+        with the target account's platform & effective configuration.
+        """
+        worker = self.get_worker(device_id)
         if not account_id:
-            return copy.deepcopy(self.base_config)
+            return worker
+        if worker.runner._thread and worker.runner._thread.is_alive():
+            return worker
         acct = self.db.get_account(account_id)
-        if not acct:
-            return copy.deepcopy(self.base_config)
-        return deep_merge(self.base_config, acct.get("config_overrides") or {})
+        if not acct or acct["device_id"] != device_id:
+            return worker
+        platform = normalize_platform(acct.get("platform"))
+        eff_cfg = self.get_effective_config(account_id, device_id=device_id)
+        dev = self.db.get_device(device_id)
+        if dev:
+            eff_cfg.setdefault("device", {})
+            eff_cfg["device"]["wda_url"] = dev.get("wda_url") or eff_cfg["device"].get("wda_url", "http://localhost:8100")
+        worker.runner.update_config(eff_cfg)
+        worker.runner.set_platform(platform, eff_cfg.get("device", {}).get("platform_coords"))
+        worker.runner.account_id = account_id
+        worker.runner.account_handle = acct.get("handle", "")
+        worker.switcher.set_platform(platform)
+        worker.switcher.detector = worker.runner.detector
+        return worker
+
+    def _has_real_devices(self, devices: Optional[List[Dict[str, Any]]] = None) -> bool:
+        devs = devices if devices is not None else self.db.get_devices()
+        return any(d.get("device_id") != "default" for d in devs)
 
     def start_schedulers(self):
-        for worker in list(self.workers.values()):
+        has_real = self._has_real_devices()
+        for did, worker in list(self.workers.items()):
+            if did == "default" and has_real:
+                continue
             worker.scheduler.start()
 
     def stop_schedulers(self):
@@ -255,6 +354,9 @@ class FleetManager:
         discovered = self.discovery.discover_devices(probe_wda=probe_wda)
         existing = {d["device_id"]: d for d in self.db.get_devices()}
         used_ports = {int(d.get("local_port", 8100)) for d in existing.values() if d["device_id"] != "default"}
+
+        if discovered and "default" in self.workers:
+            self.workers["default"].scheduler.stop()
 
         # Clean up unused empty placeholder 'default' device when real hardware is found
         if discovered and "default" in existing and len(existing) == 1:
@@ -332,9 +434,21 @@ class FleetManager:
                 live_by_udid[d["udid"]] = d
 
         devices = self.db.get_devices()
+        has_real = self._has_real_devices(devices)
         enriched: List[Dict[str, Any]] = []
         for dev in devices:
             did = dev["device_id"]
+            if did == "default" and has_real:
+                default_worker = self.workers.get("default")
+                is_default_active = bool(
+                    default_worker
+                    and (
+                        (default_worker.runner._thread and default_worker.runner._thread.is_alive())
+                        or default_worker.batch_state.get("active")
+                    )
+                )
+                if not is_default_active:
+                    continue
             worker = self.ensure_worker(did)
             accounts = self.db.get_accounts(did)
             for acct in accounts:
@@ -346,6 +460,12 @@ class FleetManager:
                     "max_daily_favorites": eff_cfg.get("safety", {}).get("max_daily_favorites", 15),
                     "max_daily_follows": eff_cfg.get("safety", {}).get("max_daily_follows", 15),
                 }
+                try:
+                    completed_cnt = self.db.get_completed_session_count(account_id=acct["account_id"])
+                    completed_int = int(completed_cnt) if isinstance(completed_cnt, (int, float)) else 0
+                except Exception:
+                    completed_int = 0
+                acct["warming_stage"] = WarmingStrategyResolver.resolve(eff_cfg, completed_int).to_dict()
 
             live_info = live_by_udid.get(did)
             if live_info:
@@ -396,15 +516,45 @@ class FleetManager:
 
         try:
             handle = acct.get("handle", "")
-            if not handle or handle.lower() in ("default", "main"):
+            target_platform = normalize_platform(acct.get("platform"))
+            prev_platform = getattr(worker.runner, "platform", "tiktok")
+            eff_cfg = self.get_effective_config(account_id, device_id=device_id)
+            dev = self.db.get_device(device_id)
+            if dev:
+                eff_cfg.setdefault("device", {})
+                eff_cfg["device"]["wda_url"] = dev.get("wda_url") or eff_cfg["device"].get("wda_url", "http://localhost:8100")
+
+            if prev_platform != target_platform:
+                try:
+                    prev_bundle = get_driver(prev_platform).profile.bundle_id
+                    worker.runner.wda.terminate_app(prev_bundle)
+                except Exception:
+                    pass
+
+            worker.runner.update_config(eff_cfg)
+            worker.runner.set_platform(target_platform, eff_cfg.get("device", {}).get("platform_coords"))
+            worker.switcher.set_platform(target_platform)
+            worker.switcher.detector = worker.runner.detector
+
+            accounts = self.db.get_accounts(device_id)
+            same_platform_accounts = [
+                a for a in accounts if normalize_platform(a.get("platform")) == target_platform
+            ]
+            if not handle or handle.lower() in ("default", "main") or len(same_platform_accounts) <= 1:
                 self.db.set_device_active_account(device_id, account_id)
-                return True, f"Selected account '{acct.get('display_name') or handle}'"
+                worker.runner.account_id = account_id
+                worker.runner.account_handle = handle
+                self._emit_event({
+                    "type": "device_stats",
+                    "device_id": device_id,
+                    "account_id": account_id,
+                    "data": worker.runner.get_stats(),
+                })
+                return True, f"Selected {get_driver(target_platform).profile.display_name} account '{acct.get('display_name') or handle}'"
 
             ok, msg = worker.switcher.switch_to_account(handle)
             if ok:
                 self.db.set_device_active_account(device_id, account_id)
-                eff_cfg = self.get_effective_config(account_id)
-                worker.runner.update_config(eff_cfg)
                 worker.runner.account_id = account_id
                 worker.runner.account_handle = handle
                 self._emit_event({
@@ -444,20 +594,37 @@ class FleetManager:
             return False, "Device is busy switching or running another operation"
 
         try:
-            eff_cfg = self.get_effective_config(account_id) if acct else copy.deepcopy(self.base_config)
+            target_platform = normalize_platform(acct.get("platform") if acct else None)
+            prev_platform = getattr(worker.runner, "platform", "tiktok")
+            eff_cfg = self.get_effective_config(account_id, device_id=device_id) if acct else copy.deepcopy(self.base_config)
             eff_cfg.setdefault("device", {})
             eff_cfg["device"]["wda_url"] = dev.get("wda_url") or eff_cfg["device"].get("wda_url", "http://localhost:8100")
-            if dev.get("bundle_id"):
+            eff_cfg["device"]["platform"] = target_platform
+            if target_platform == "tiktok" and dev.get("bundle_id") and not eff_cfg["device"].get("bundle_id"):
                 eff_cfg["device"]["bundle_id"] = dev["bundle_id"]
+
+            if prev_platform != target_platform:
+                try:
+                    prev_bundle = get_driver(prev_platform).profile.bundle_id
+                    worker.runner.wda.terminate_app(prev_bundle)
+                except Exception:
+                    pass
+
             worker.runner.update_config(eff_cfg)
+            worker.runner.set_platform(target_platform, eff_cfg.get("device", {}).get("platform_coords"))
+            worker.switcher.set_platform(target_platform)
+            worker.switcher.detector = worker.runner.detector
 
             handle = acct["handle"] if acct else ""
+            same_platform_accounts = [
+                a for a in accounts if normalize_platform(a.get("platform")) == target_platform
+            ]
             should_switch = (
                 not skip_switch
                 and acct is not None
                 and bool(handle)
                 and handle.lower() not in ("default", "main")
-                and (len(accounts) > 1 or dev.get("active_account_id") != account_id)
+                and len(same_platform_accounts) > 1
             )
             if should_switch:
                 ok, msg = worker.switcher.switch_to_account(handle)
@@ -475,7 +642,7 @@ class FleetManager:
             )
             if not started:
                 return False, "Session failed to start"
-            return True, f"Started {duration_minutes}m session for @{handle or 'default'}"
+            return True, f"Started {duration_minutes}m {get_driver(target_platform).profile.display_name} session for @{handle or 'default'}"
         finally:
             worker.device_lock.release()
 
@@ -571,7 +738,13 @@ class FleetManager:
 
     def start_all_devices(self, duration_minutes: int = 15) -> Dict[str, Any]:
         """Starts warming sessions on all enabled registered devices concurrently."""
-        devices = [d for d in self.db.get_devices() if d.get("enabled", True)]
+        all_devices = self.db.get_devices()
+        has_real = self._has_real_devices(all_devices)
+        devices = [
+            d
+            for d in all_devices
+            if d.get("enabled", True) and not (has_real and d.get("device_id") == "default")
+        ]
         results: Dict[str, Any] = {}
         res_lock = threading.Lock()
         threads: List[threading.Thread] = []

@@ -8,52 +8,108 @@ vision:
   enabled: true
   recognition_level: accurate
   scan_full_screen: true
+warming:
+  mode: search_first
+  stage_override: auto
+  fyp_ocr_enabled: false
+  fyp_guard_every_min_videos: 5
+  fyp_guard_every_max_videos: 8
+  search_guard_every_min_videos: 6
+  search_guard_every_max_videos: 10
+  stages:
+    stage_1_seed:
+      label: Cold Seed
+      min_sessions: 0
+      search_time_ratio: 0.8
+      search_blocks_min: 2
+      search_blocks_max: 4
+      videos_per_term_min: 8
+      videos_per_term_max: 14
+      search_dwell_min_sec: 10
+      search_dwell_max_sec: 22
+    stage_2_blend:
+      label: Algorithm Blend
+      min_sessions: 6
+      search_time_ratio: 0.55
+      search_blocks_min: 2
+      search_blocks_max: 3
+      videos_per_term_min: 6
+      videos_per_term_max: 10
+      search_dwell_min_sec: 8
+      search_dwell_max_sec: 18
+    stage_3_maintain:
+      label: Organic Maintain
+      min_sessions: 16
+      search_time_ratio: 0.3
+      search_blocks_min: 1
+      search_blocks_max: 2
+      videos_per_term_min: 4
+      videos_per_term_max: 8
+      search_dwell_min_sec: 7
+      search_dwell_max_sec: 15
 niche:
   seed_search_enabled: true
   seed_terms:
-  - kukirin
-  - ausom
-  - lonnyo
-  - vesc
-  - escooter
-  - electricscooter
-  - hyperscooter
-  - pevlifestyle
-  - escooterride
-  - scootertok
-  - fyp
-  - vescproject
-  - diypev
-  - diyescooter
-  - customescooter
-  - scootertuning
-  - kukiring3pro
-  - escootermod
-  - pevmods
-  - fastescooter
-  - speedrun
-  - toprun
-  - kukiring4
-  - ausomgallop
-  - povride
-  - pevracing
-  - electricmobility
-  - vsett
-  - flipsky
-  - nami
-  - dualtron
-  - ninebot
-  - teverun
-  - trottinette electrique puissante
-  - escooter p settings
-  - escooter speed unlock
-  - segway zt3 pro
-  - kaabo wolf king
-  - inmotion rs
-  - stark varg top speed
-  - 72v escooter build
-  - escooter wheelie
-  - minimotors rovoron
+  - vibe coding
+  - AI assisted coding
+  - coding with AI
+  - building apps with AI
+  - no code app building
+  - prompt driven development
+  - AI prototyping
+  - rapid prototyping with AI
+  - AI software development
+  - indie hacker projects
+  - Cursor AI
+  - Claude Code
+  - Replit AI
+  - Lovable AI
+  - Bolt.new
+  - v0 by Vercel
+  - Windsurf editor
+  - GitHub Copilot
+  - ChatGPT coding
+  - Figma AI
+  - Supabase
+  - Firebase app development
+  - Framer websites
+  - Webflow AI
+  - Make.com automation
+  - build a SaaS
+  - AI app ideas
+  - weekend coding project
+  - landing page inspiration
+  - portfolio website ideas
+  - build a mobile app
+  - dashboard design inspiration
+  - micro SaaS ideas
+  - productivity app ideas
+  - AI chatbot projects
+  - personal website design
+  - startup MVP
+  - side project showcase
+  - app UI inspiration
+  - website redesign
+  - indie hacker
+  - build in public
+  - developer creator
+  - coding tutorial
+  - web development tips
+  - JavaScript projects
+  - Python automation
+  - frontend development
+  - full stack development
+  - UI UX design
+  - product design process
+  - software engineering memes
+  - startup founder journey
+  - solo founder
+  - creator tools
+  - AI workflow automation
+  - AI agents
+  - no code automation
+  - startup productivity
+  - digital product building
   target_keywords:
   - kukirin
   - ausom
@@ -98,11 +154,11 @@ niche:
   - escooterlife
   - fieldweakening
   - bms
-  seed_videos_min: 2
-  seed_videos_max: 5
-  seed_video_dwell_min_sec: 7
-  seed_video_dwell_max_sec: 15
-  seed_videos_per_term: 3
+  seed_videos_min: 6
+  seed_videos_max: 12
+  seed_video_dwell_min_sec: 9
+  seed_video_dwell_max_sec: 18
+  seed_videos_per_term: 8
   searches_per_session_min: 0
   searches_per_session_max: 2
   search_initial_delay_min: 5
@@ -199,3 +255,54 @@ scheduler:
     evening:
     - '19:30'
     - '22:15'
+platforms:
+  tiktok:
+    bundle_id: com.zhiliaoapp.musically
+  instagram:
+    bundle_id: com.burbn.instagram
+    coords:
+      reels_tab_x: 0.3
+      reels_tab_y: 0.935
+      explore_tab_x: 0.7
+      explore_tab_y: 0.935
+      profile_tab_x: 0.9
+      profile_tab_y: 0.935
+    safety:
+      max_daily_videos: 120
+      max_daily_likes: 25
+      max_daily_favorites: 12
+      max_daily_follows: 10
+    probabilities:
+      like_base_min: 0.04
+      like_base_max: 0.12
+      like_base: 0.08
+      like_niche_min: 0.28
+      like_niche_max: 0.45
+      like_niche: 0.35
+      favorite_base_min: 0.01
+      favorite_base_max: 0.03
+      favorite_base: 0.02
+      favorite_niche_min: 0.1
+      favorite_niche_max: 0.18
+      favorite_niche: 0.14
+    follow:
+      follows_per_session_min: 1
+      follows_per_session_max: 2
+failure_reporting:
+  enabled: true
+  reports_dir: logs/failures
+  save_annotated_screenshot: true
+  max_reports_retained: 200
+  breadcrumb_limit: 40
+  dedupe_window_sec: 10
+visual_verification:
+  enabled: true
+  platform_scope:
+  - instagram
+  - tiktok
+  mode: shadow
+  confidence_threshold: 0.75
+  verify_every_video: true
+  verify_every_action: true
+  log_mismatches_dir: logs/visual_shadow
+  max_mismatch_snapshots: 50

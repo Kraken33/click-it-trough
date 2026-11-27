@@ -12,10 +12,14 @@ from PIL import Image
 
 from ..bridge.device_manager import DeviceManager
 from ..physics.gesture import BiometricGestureEngine
+from ..platforms.base import normalize_platform
+from ..platforms.registry import get_driver
 from ..safety.alert import SafetySentinel
+from ..safety.failure_reporter import FailureReporter
 from ..vision.detector import ScreenDetector
 from ..vision.ocr import VisionOCR
 from .niche_trainer import NicheTrainer
+from .warming_strategy import WarmingStrategyResolver
 from ..storage.session_db import SessionDatabase
 
 logger = logging.getLogger(__name__)
@@ -35,6 +39,7 @@ class SessionStats:
     device_id: str = "default"
     account_id: str = "default"
     account_handle: str = ""
+    platform: str = "tiktok"
     start_time: str = ""
     duration_seconds: int = 0
     videos_watched: int = 0
@@ -46,6 +51,12 @@ class SessionStats:
     niche_matched_count: int = 0
     follows_count: int = 0
     session_follow_target: int = 0
+    search_videos_watched: int = 0
+    fyp_videos_watched: int = 0
+    search_blocks_completed: int = 0
+    warming_stage: str = ""
+    current_source: str = "FYP"
+    active_seed_term: str = ""
     current_action: str = "Ready"
     current_dwell_remaining: float = 0.0
     current_caption: str = ""
@@ -68,13 +79,30 @@ class SessionRunner:
         device_id: str = "default",
         account_id: str = "default",
         account_handle: str = "",
+        platform: Optional[str] = None,
+        on_failure_report: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         self.config = config
         self.device_id = device_id or "default"
         self.account_id = account_id or "default"
         self.account_handle = account_handle or ""
+
+        dev_cfg = config.get("device", {})
+        if platform:
+            resolved_platform = normalize_platform(platform)
+        elif dev_cfg.get("platform"):
+            resolved_platform = normalize_platform(dev_cfg.get("platform"))
+        elif dev_cfg.get("bundle_id") == "com.burbn.instagram":
+            resolved_platform = "instagram"
+        else:
+            resolved_platform = "tiktok"
+
+        self.platform = resolved_platform
+        self.driver = get_driver(self.platform)
+        self.profile = self.driver.profile
+
         self.device_manager = device_manager or DeviceManager(
-            wda_url=config.get("device", {}).get("wda_url", "http://localhost:8100"),
+            wda_url=dev_cfg.get("wda_url", "http://localhost:8100"),
             udid=None if self.device_id == "default" else self.device_id,
         )
         self.wda = self.device_manager.client
@@ -95,11 +123,22 @@ class SessionRunner:
         # Vision & Safety Components
         recognition_level = config.get("vision", {}).get("recognition_level", "accurate")
         self.ocr = VisionOCR(recognition_level=recognition_level)
-        self.detector = ScreenDetector(self.ocr)
+        self.detector = self.driver.create_detector(self.ocr)
         self.safety = SafetySentinel(
             screenshot_dir=config.get("safety", {}).get("screenshot_dir", "logs/captchas"),
             play_sound=config.get("safety", {}).get("play_sound_on_alert", True),
             macos_notification=config.get("safety", {}).get("macos_notification", True),
+        )
+        fr_cfg = config.get("failure_reporting", {}) or {}
+        self.failure_reporter = FailureReporter(
+            reports_dir=fr_cfg.get("reports_dir", "logs/failures"),
+            enabled=fr_cfg.get("enabled", True),
+            save_annotated_screenshot=fr_cfg.get("save_annotated_screenshot", True),
+            max_reports_retained=int(fr_cfg.get("max_reports_retained", 200)),
+            breadcrumb_limit=int(fr_cfg.get("breadcrumb_limit", 40)),
+            dedupe_window_sec=float(fr_cfg.get("dedupe_window_sec", 10.0)),
+            db=self.db,
+            on_failure=on_failure_report,
         )
 
         # Niche Trainer
@@ -107,17 +146,21 @@ class SessionRunner:
         self.trainer = NicheTrainer(
             target_keywords=niche_cfg.get("target_keywords", []),
             seed_terms=niche_cfg.get("seed_terms", []),
+            platform=self.platform,
         )
 
         # Gesture Engine (initialized lazily or with defaults)
         phys_cfg = config.get("physics", {})
+        platform_coords = self._extract_platform_coords(config, self.platform)
         self.gesture = BiometricGestureEngine(
             client=self.wda,
-            screen_width=config.get("device", {}).get("screen_width", 393),
-            screen_height=config.get("device", {}).get("screen_height", 852),
+            screen_width=dev_cfg.get("screen_width", 393),
+            screen_height=dev_cfg.get("screen_height", 852),
             handedness=phys_cfg.get("handedness", "right"),
             curve_deviation_px=phys_cfg.get("curve_deviation_px", 24.0),
             jitter_intensity_px=phys_cfg.get("jitter_intensity_px", 2.0),
+            platform=self.platform,
+            platform_coords=platform_coords,
         )
 
         # Threading & Control Flags
@@ -125,11 +168,61 @@ class SessionRunner:
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._skip_flag = threading.Event()
+        self._configure_visual_verification()
         self.stats = SessionStats(
             device_id=self.device_id,
             account_id=self.account_id,
             account_handle=self.account_handle,
+            platform=self.platform,
         )
+
+    @staticmethod
+    def _extract_platform_coords(config: Dict[str, Any], platform: str) -> Optional[Dict[str, Any]]:
+        dev_coords = (config.get("device") or {}).get("platform_coords")
+        if isinstance(dev_coords, dict) and dev_coords:
+            return dev_coords
+        plat_cfg = ((config.get("platforms") or {}).get(platform) or {}).get("coords")
+        return plat_cfg if isinstance(plat_cfg, dict) else None
+
+    def set_platform(self, platform: str, platform_coords: Optional[Dict[str, Any]] = None) -> None:
+        """Switches active platform driver, detector, gesture geometry, and trainer."""
+        new_platform = normalize_platform(platform)
+        coords = platform_coords if platform_coords is not None else self._extract_platform_coords(self.config, new_platform)
+        platform_changed = new_platform != self.platform
+
+        self.platform = new_platform
+        self.driver = get_driver(new_platform)
+        self.profile = self.driver.profile
+        self.stats.platform = new_platform
+
+        if platform_changed:
+            self.detector = self.driver.create_detector(self.ocr)
+
+        if hasattr(self, "gesture") and hasattr(self.gesture, "set_platform"):
+            self.gesture.set_platform(new_platform, coords)
+        if hasattr(self, "trainer"):
+            self.trainer.platform = new_platform
+        self._configure_visual_verification()
+
+    def _configure_visual_verification(self) -> None:
+        """Applies visual_verification config to platform detectors within configured platform_scope."""
+        vv_cfg = self.config.get("visual_verification")
+        if not isinstance(vv_cfg, dict):
+            return
+        scope = [normalize_platform(p) for p in (vv_cfg.get("platform_scope") or ["instagram", "tiktok"])]
+        if hasattr(self.detector, "configure_visual_verification"):
+            if self.platform in scope:
+                self.detector.configure_visual_verification(vv_cfg)
+            else:
+                self.detector.configure_visual_verification({"enabled": False, "mode": "ocr_only"})
+
+    def _is_visual_check_enabled(self, flag_key: str) -> bool:
+        vv_cfg = self.config.get("visual_verification")
+        if not isinstance(vv_cfg, dict) or not vv_cfg.get("enabled", False):
+            return False
+        if not bool(vv_cfg.get(flag_key, True)):
+            return False
+        return getattr(self.detector, "_visual_mode", "ocr_only") != "ocr_only"
 
     def update_config(self, new_config: Dict[str, Any]):
         """Dynamically updates running configuration parameters from Web UI."""
@@ -140,6 +233,24 @@ class SessionRunner:
         vision_level = self.config.get("vision", {}).get("recognition_level")
         if vision_level and hasattr(self, "ocr"):
             self.ocr.recognition_level = vision_level
+        dev_cfg = self.config.get("device", {})
+        if dev_cfg.get("platform"):
+            self.set_platform(dev_cfg["platform"])
+        elif hasattr(self.gesture, "set_platform"):
+            self.gesture.set_platform(self.platform, self._extract_platform_coords(self.config, self.platform))
+        fr_cfg = self.config.get("failure_reporting", {}) or {}
+        if hasattr(self, "failure_reporter") and self.failure_reporter:
+            if "enabled" in fr_cfg:
+                self.failure_reporter.enabled = bool(fr_cfg["enabled"])
+            if "reports_dir" in fr_cfg and fr_cfg["reports_dir"]:
+                self.failure_reporter.reports_dir = str(fr_cfg["reports_dir"])
+            if "save_annotated_screenshot" in fr_cfg:
+                self.failure_reporter.save_annotated_screenshot = bool(fr_cfg["save_annotated_screenshot"])
+            if "max_reports_retained" in fr_cfg:
+                self.failure_reporter.max_reports_retained = int(fr_cfg["max_reports_retained"])
+            if "dedupe_window_sec" in fr_cfg:
+                self.failure_reporter.dedupe_window_sec = float(fr_cfg["dedupe_window_sec"])
+        self._configure_visual_verification()
 
     def get_stats(self) -> Dict[str, Any]:
         """Returns snapshot of current session metrics."""
@@ -150,11 +261,63 @@ class SessionRunner:
         for k, v in kwargs.items():
             if hasattr(self.stats, k):
                 setattr(self.stats, k, v)
+        if hasattr(self, "failure_reporter") and self.failure_reporter:
+            self.failure_reporter.record_breadcrumb(action)
         if self.on_status_update:
             try:
                 self.on_status_update(self.get_stats())
             except Exception as e:
                 logger.debug(f"Broadcast error: {e}")
+
+    def _report_failure(
+        self,
+        category: str,
+        summary: str,
+        severity: str = "error",
+        component: str = "session_runner",
+        step: str = "",
+        screen_image: Optional[Any] = None,
+        detected_state: Optional[str] = None,
+        detected_markers: Optional[List[str]] = None,
+        exception: Optional[BaseException] = None,
+        context: Optional[Dict[str, Any]] = None,
+        capture_if_missing: bool = False,
+        force: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        reporter = getattr(self, "failure_reporter", None)
+        if reporter is None:
+            return None
+        ctx = dict(context or {})
+        if hasattr(self, "gesture") and self.gesture is not None:
+            ctx.setdefault("screen_width", getattr(self.gesture, "screen_width", 393))
+            ctx.setdefault("screen_height", getattr(self.gesture, "screen_height", 852))
+        try:
+            return reporter.capture_failure(
+                category=category,
+                summary=summary,
+                severity=severity,
+                component=component,
+                step=step,
+                screen_image=screen_image,
+                device_manager=getattr(self, "device_manager", None),
+                capture_if_missing=capture_if_missing,
+                ocr=getattr(self, "ocr", None),
+                detector=getattr(self, "detector", None),
+                detected_state=detected_state,
+                detected_markers=detected_markers,
+                exception=exception,
+                context=ctx,
+                device_id=getattr(self, "device_id", "default"),
+                account_id=getattr(self, "account_id", "default"),
+                account_handle=getattr(self, "account_handle", ""),
+                platform=getattr(self, "platform", "tiktok"),
+                session_id=getattr(self.stats, "session_id", ""),
+                stats_snapshot=self.get_stats(),
+                force=force,
+            )
+        except Exception as e:
+            logger.debug(f"Failure report capture error: {e}")
+            return None
 
     def start(
         self,
@@ -181,13 +344,26 @@ class SessionRunner:
         f_max = int(follow_cfg.get("follows_per_session_max", 3))
         follow_target = random.randint(min(f_min, f_max), max(f_min, f_max))
 
+        warming_stage_id = ""
+        if "warming" in self.config:
+            completed_cnt = 0
+            if self.db and hasattr(self.db, "get_completed_session_count"):
+                try:
+                    completed_cnt = self.db.get_completed_session_count(account_id=self.account_id)
+                except Exception:
+                    completed_cnt = 0
+            warming_stage_id = WarmingStrategyResolver.resolve(self.config, completed_cnt).stage_id
+
         self.stats = SessionStats(
             session_id=datetime.now().strftime("sess_%Y%m%d_%H%M%S_%f")[:24],
             device_id=self.device_id,
             account_id=self.account_id,
             account_handle=self.account_handle,
+            platform=self.platform,
             start_time=datetime.now().isoformat(),
             session_follow_target=follow_target,
+            warming_stage=warming_stage_id,
+            current_source=self.profile.feed_label,
             state=SessionState.RUNNING,
             current_action="Starting session...",
         )
@@ -201,6 +377,8 @@ class SessionRunner:
                     session_follow_target=follow_target,
                     device_id=self.device_id,
                     account_id=self.account_id,
+                    warming_stage=warming_stage_id,
+                    platform=self.platform,
                 )
             except Exception as e:
                 logger.error(f"Failed to record session start in DB: {e}")
@@ -225,56 +403,90 @@ class SessionRunner:
         self.stats.state = SessionState.RUNNING
         self._broadcast_status("Resuming session...")
 
+    def _resolve_bundle_id(self) -> str:
+        dev_bundle = self.config.get("device", {}).get("bundle_id")
+        if self.platform == "instagram":
+            if dev_bundle and dev_bundle != "com.zhiliaoapp.musically":
+                return str(dev_bundle)
+            return self.profile.bundle_id
+        return str(dev_bundle or self.profile.bundle_id)
+
+    def _is_target_app_open(self, screen: Image.Image) -> Tuple[bool, List[str]]:
+        return self.driver.is_app_open(self.detector, screen)
+
     def ensure_app_open(self, max_retries: int = 4) -> bool:
         """
-        Launches TikTok and uses OCR to verify that TikTok-specific UI text
-        (e.g. 'For You', 'Following', 'LIVE', navigation bar) is present on screen.
-        Retries launch if not verified.
+        Launches the target platform app and uses OCR (plus foreground app state when available)
+        to verify that the app UI is active on screen. Retries launch if not verified.
         """
+        bundle_id = self._resolve_bundle_id()
+        app_name = self.profile.display_name
+
+        def _app_is_foreground() -> bool:
+            fn = getattr(self.wda, "is_app_foreground", None)
+            fg = fn(bundle_id) if callable(fn) else None
+            if isinstance(fg, bool):
+                return fg
+            return True
+
         # Fast path: check if app is already open and verified on screen
         screen = self.device_manager.get_screen()
-        if screen:
-            is_open, markers = self.detector.is_tiktok_open(screen)
+        last_screen = screen
+        if screen and _app_is_foreground():
+            is_open, markers = self._is_target_app_open(screen)
             if is_open:
                 return True
 
-        bundle_id = self.config.get("device", {}).get("bundle_id", "com.zhiliaoapp.musically")
         for attempt in range(1, max_retries + 1):
             if self._stop_event.is_set():
                 return False
-            self._broadcast_status(f"Opening TikTok (attempt {attempt}/{max_retries})...")
+            self._broadcast_status(f"Opening {app_name} (attempt {attempt}/{max_retries})...")
             try:
                 self.wda.launch_app(bundle_id)
             except Exception as e:
                 logger.debug(f"Error launching app: {e}")
-            time.sleep(2.0)
+            time.sleep(2.5)
 
-            # OCR verification
-            screen = self.device_manager.get_screen()
+            # OCR + foreground app state verification
+            screen = self._fresh_screen_img()
             if screen:
-                is_open, markers = self.detector.is_tiktok_open(screen)
+                last_screen = screen
+            if screen and _app_is_foreground():
+                is_open, markers = self._is_target_app_open(screen)
                 if is_open:
-                    self._broadcast_status(f"TikTok verified open via OCR [{', '.join(markers[:3])}]")
-                    logger.info(f"TikTok launch verified via OCR: {markers}")
+                    self._broadcast_status(f"{app_name} verified open via OCR [{', '.join(markers[:3])}]")
+                    logger.info(f"{app_name} launch verified via OCR: {markers}")
                     return True
                 else:
-                    logger.warning(f"TikTok not detected on screen via OCR on attempt {attempt}")
+                    logger.warning(f"{app_name} not detected on screen via OCR on attempt {attempt}")
+            elif screen:
+                logger.warning(f"Foreground app is not {bundle_id} on attempt {attempt}; retrying launch...")
             time.sleep(1.0)
 
-        self._broadcast_status("TikTok launch could not be confirmed via OCR.")
+        self._broadcast_status(f"{app_name} launch could not be confirmed via OCR.")
+        self._report_failure(
+            category="app_launch_failed",
+            summary=f"{app_name} launch could not be confirmed via OCR after {max_retries} attempt(s).",
+            severity="error",
+            step="ensure_app_open",
+            screen_image=last_screen,
+            context={"bundle_id": bundle_id, "max_retries": max_retries},
+        )
         return False
 
     def close_app(self, max_retries: int = 3) -> bool:
         """
-        Terminates TikTok and uses OCR to verify that the device is on the iOS home screen
-        (e.g. 'App Library', 'Suggestions', folder titles) and TikTok is no longer visible.
+        Terminates the target app and uses OCR to verify that the device is on the iOS home screen
+        and the app is no longer visible.
         """
         if not self.config.get("device", {}).get("close_app_on_finish", True):
             return True
 
-        bundle_id = self.config.get("device", {}).get("bundle_id", "com.zhiliaoapp.musically")
+        bundle_id = self._resolve_bundle_id()
+        app_name = self.profile.display_name
+        last_screen = None
         for attempt in range(1, max_retries + 1):
-            self._broadcast_status(f"Closing TikTok & returning home (attempt {attempt}/{max_retries})...")
+            self._broadcast_status(f"Closing {app_name} & returning home (attempt {attempt}/{max_retries})...")
             try:
                 self.wda.terminate_app(bundle_id)
             except Exception as e:
@@ -288,25 +500,35 @@ class SessionRunner:
             # OCR verification
             screen = self.device_manager.get_screen()
             if screen:
+                last_screen = screen
                 is_home, home_markers = self.detector.is_homescreen_open(screen)
-                is_tiktok, _ = self.detector.is_tiktok_open(screen)
-                if is_home or not is_tiktok:
-                    label = ', '.join(home_markers[:3]) if home_markers else 'TikTok closed'
+                is_app, _ = self._is_target_app_open(screen)
+                if is_home or not is_app:
+                    label = ', '.join(home_markers[:3]) if home_markers else f'{app_name} closed'
                     self._broadcast_status(f"Home screen verified via OCR [{label}]")
                     logger.info(f"App termination verified via OCR. Homescreen markers: {home_markers}")
                     return True
                 else:
-                    logger.warning(f"TikTok still detected on screen via OCR on attempt {attempt}")
+                    logger.warning(f"{app_name} still detected on screen via OCR on attempt {attempt}")
             time.sleep(0.8)
 
         self._broadcast_status("App close attempted.")
+        self._report_failure(
+            category="app_close_failed",
+            summary=f"Could not verify {app_name} terminated after {max_retries} attempt(s).",
+            severity="warning",
+            step="close_app",
+            screen_image=last_screen,
+            context={"bundle_id": bundle_id, "max_retries": max_retries},
+        )
         return False
 
     def restart_app(self) -> bool:
-        """Cleanly terminates and re-launches TikTok app."""
-        bundle_id = self.config.get("device", {}).get("bundle_id", "com.zhiliaoapp.musically")
-        self._broadcast_status("Restarting TikTok cleanly...")
-        logger.info(f"Restarting TikTok app ({bundle_id})...")
+        """Cleanly terminates and re-launches target platform app."""
+        bundle_id = self._resolve_bundle_id()
+        app_name = self.profile.display_name
+        self._broadcast_status(f"Restarting {app_name} cleanly...")
+        logger.info(f"Restarting {app_name} app ({bundle_id})...")
         try:
             self.wda.terminate_app(bundle_id)
         except Exception as e:
@@ -314,64 +536,167 @@ class SessionRunner:
         time.sleep(1.2)
         return self.ensure_app_open(max_retries=3)
 
+    def _fresh_screen_img(self) -> Optional[Image.Image]:
+        """Captures a fresh device screenshot, bypassing the 1.0s mirror cache when supported."""
+        try:
+            return self.device_manager.get_screen(force_fresh=True)
+        except TypeError:
+            return self.device_manager.get_screen()
+
     def open_comments_verified(self, max_retries: int = 3) -> bool:
         """
         Taps comment icon and uses OCR to verify that the comment drawer/sheet
-        is actually open on screen (e.g. 'comments', 'Add comment', 'Reply').
-        If not verified, retries the tap.
+        is actually open on screen. If keyboard/input accidentally opened, dismisses keyboard.
         """
+        w, h = self.gesture.screen_width, self.gesture.screen_height
+
+        def _tap_comment_at(tx: Optional[float] = None, ty: Optional[float] = None) -> bool:
+            if tx is not None and ty is not None:
+                try:
+                    return self.gesture.tap_comments_icon(x=tx, y=ty)
+                except TypeError:
+                    return self.gesture.tap_comments_icon()
+            return self.gesture.tap_comments_icon()
+
+        pre_screen = None
+        if self.platform == "instagram":
+            pre_screen = self._fresh_screen_img()
+            if pre_screen is not None:
+                pre_state, _ = self.detector.detect_screen_state(pre_screen)
+                if pre_state == "comments":
+                    return True
+                if pre_state != "unknown" and not self.driver.is_feed_state(pre_state):
+                    self.driver.prepare_session_feed(self)
+                    pre_screen = self._fresh_screen_img()
+
+        last_screen = pre_screen
         for attempt in range(1, max_retries + 1):
             if self._stop_event.is_set():
                 return False
             self._broadcast_status(f"Opening comment section 💬 (attempt {attempt}/{max_retries})...")
-            self.gesture.tap_comments_icon()
-            time.sleep(1.8)
 
-            screen = self.device_manager.get_screen()
+            if self.platform == "instagram":
+                if attempt == 1:
+                    cur_screen = pre_screen if pre_screen is not None else self._fresh_screen_img()
+                    pre_screen = None
+                    coords = None
+                    if cur_screen is not None and hasattr(self.detector, "find_comment_icon_coords"):
+                        coords = self.detector.find_comment_icon_coords(cur_screen)
+                    if coords:
+                        logger.info(
+                            f"Instagram comment icon detected at ({coords[0]:.1f}, {coords[1]:.1f})"
+                        )
+                        _tap_comment_at(coords[0], coords[1])
+                    else:
+                        _tap_comment_at()
+                elif attempt == 2:
+                    # Reels with inline 'Not interested | Interested' pills shift the sidebar up ~5.4%
+                    _tap_comment_at(w * 0.922, h * 0.519)
+                else:
+                    _tap_comment_at(w * 0.922, h * 0.548)
+            else:
+                _tap_comment_at()
+
+            time.sleep(1.4)
+
+            screen = self._fresh_screen_img()
             if screen:
+                last_screen = screen
+                is_kb, _ = self.detector.is_comment_input_open(screen)
+                if is_kb:
+                    self.wda.dismiss_keyboard()
+                    time.sleep(0.5)
+                    screen = self._fresh_screen_img() or screen
+                    last_screen = screen
                 is_open, markers = self.detector.is_comment_section_open(screen)
                 if is_open:
                     self._broadcast_status(f"Comment drawer verified open via OCR [{', '.join(markers[:2])}]")
                     logger.info(f"Comment section opened successfully, OCR verified: {markers}")
                     return True
-                else:
-                    logger.warning(f"Comment drawer not detected on screen via OCR on attempt {attempt}")
-            time.sleep(0.5)
+                logger.warning(f"Comment drawer not detected on screen via OCR on attempt {attempt}")
+
+                if self.platform == "instagram" and attempt < max_retries:
+                    is_share = self.detector.is_share_sheet_open(screen)[0]
+                    is_more = (
+                        hasattr(self.detector, "is_more_sheet_open")
+                        and self.detector.is_more_sheet_open(screen)[0]
+                    )
+                    if is_share or is_more:
+                        logger.info("Dismissing accidental Share/More sheet before retrying Instagram comments...")
+                        if callable(getattr(self.gesture, "swipe_down_dismiss_sheet", None)):
+                            self.gesture.swipe_down_dismiss_sheet()
+                        else:
+                            self.wda.tap(w * 0.50, h * 0.14)
+                        time.sleep(0.5)
+            time.sleep(0.4)
 
         self._broadcast_status("Could not verify comment drawer via OCR.")
+        self._report_failure(
+            category="comment_open_failed",
+            summary=f"Could not verify comment drawer open via OCR after {max_retries} attempt(s).",
+            severity="warning",
+            step="open_comments_verified",
+            screen_image=last_screen,
+            context={"max_retries": max_retries},
+        )
         return False
 
     def close_comments_verified(self, max_retries: int = 3) -> bool:
         """
-        Closes the comment drawer and uses OCR to verify that the comment drawer/sheet
-        is no longer present on screen and the video feed is active.
+        Closes the comment drawer and uses fresh OCR screenshots to verify that
+        the comment drawer/input is closed and we are back on the video player.
         """
+        w, h = self.gesture.screen_width, self.gesture.screen_height
+        last_screen = None
         for attempt in range(1, max_retries + 1):
             self._broadcast_status(f"Closing comment section (attempt {attempt}/{max_retries})...")
-            # Dismiss keyboard first in case comment input field is focused
             self.wda.dismiss_keyboard()
-            self.gesture.close_comments_drawer()
-            time.sleep(1.2)
+            if attempt == 1:
+                self.gesture.close_comments_drawer()
+            elif attempt == 2 and callable(getattr(self.gesture, "swipe_down_dismiss_sheet", None)):
+                self.gesture.swipe_down_dismiss_sheet()
+            elif self.platform == "instagram":
+                drag_ok = self.wda.press_and_drag_with_velocity(
+                    w * 0.50,
+                    h * 0.16,
+                    w * 0.50,
+                    h * 0.86,
+                    velocity=2400.0,
+                    press_duration=0.02,
+                    hold_duration=0.0,
+                )
+                if not drag_ok:
+                    self.wda.swipe(direction="down", x=w * 0.50, y=h * 0.16, velocity=2400.0)
+                time.sleep(0.25)
+                self.wda.tap(w * 0.50, h * 0.09)
+            else:
+                # Tap top-right 'X' on sheet header (calibrated ~0.941, 0.347) + upper backdrop
+                self.wda.tap(w * 0.941, h * 0.347)
+                time.sleep(0.25)
+                self.wda.tap(w * 0.50, h * 0.16)
+            time.sleep(1.0)
 
-            screen = self.device_manager.get_screen()
+            screen = self._fresh_screen_img()
             if screen:
+                last_screen = screen
                 is_open, markers = self.detector.is_comment_section_open(screen)
                 is_kb, _ = self.detector.is_comment_input_open(screen)
                 if not is_open and not is_kb:
                     self._broadcast_status("Comment drawer verified closed via OCR.")
                     logger.info("Comment section closed successfully, verified via OCR.")
                     return True
-                else:
-                    logger.warning(f"Comment drawer/input still detected on screen via OCR [{', '.join(markers)}], retrying close...")
-                    # Fallback dismissal tap
-                    w, h = self.gesture.screen_width, self.gesture.screen_height
-                    if attempt % 2 == 1:
-                        self.wda.tap(w * 0.5, h * 0.15)
-                    else:
-                        self.wda.tap(w * 0.935, h * 0.38)
-            time.sleep(0.5)
+                logger.warning(f"Comment drawer/input still detected on screen via OCR [{', '.join(markers)}], retrying close...")
+            time.sleep(0.3)
 
         self._broadcast_status("Comment drawer close attempted.")
+        self._report_failure(
+            category="comment_close_failed",
+            summary=f"Comment drawer remained open or unverified after {max_retries} close attempt(s).",
+            severity="warning",
+            step="close_comments_verified",
+            screen_image=last_screen,
+            context={"max_retries": max_retries},
+        )
         return False
 
     def _tap_for_you_tab(self, screen: Optional[Image.Image] = None):
@@ -392,6 +717,9 @@ class SessionRunner:
         failure and persists screenshot to logs/unrecognized_screens/.
         """
         w, h = self.gesture.screen_width, self.gesture.screen_height
+        last_screen = None
+        last_state = ""
+        last_markers: List[str] = []
 
         for step in range(1, max_attempts + 1):
             screen = self.device_manager.get_screen()
@@ -400,13 +728,16 @@ class SessionRunner:
                 continue
 
             state, markers = self.detector.detect_screen_state(screen)
+            last_screen = screen
+            last_state = state
+            last_markers = list(markers or [])
             marker_str = f"[{', '.join(markers[:2])}]" if markers else ""
 
             if state == "transition":
                 time.sleep(0.4)
                 continue
 
-            if state == "feed" or (self.detector.is_feed_navigation_visible(screen) and state not in ("comment_input", "keyboard", "comments", "share", "likes_list", "tako", "popup", "unknown")):
+            if self.driver.is_feed_state(state) or (self.detector.is_feed_navigation_visible(screen) and state not in ("comment_input", "keyboard", "comments", "more_sheet", "share", "likes_list", "tako", "popup", "search", "search_video", "profile", "feed_wrong_tab", "unknown")):
                 self._broadcast_status("Confirmed on video feed ✅")
                 logger.info(f"[Step {step}] Confirmed on video feed ✅")
                 return True, "feed"
@@ -414,10 +745,10 @@ class SessionRunner:
             if state == "unknown":
                 # Double-check: wait 0.5s and re-evaluate to eliminate transient rendering glitches
                 time.sleep(0.5)
-                retry_screen = self.device_manager.get_screen()
+                retry_screen = self._fresh_screen_img()
                 if retry_screen:
                     r_state, r_markers = self.detector.detect_screen_state(retry_screen)
-                    if r_state == "feed" or (self.detector.is_feed_navigation_visible(retry_screen) and r_state not in ("comment_input", "keyboard", "comments", "share", "likes_list", "tako", "popup", "unknown")):
+                    if self.driver.is_feed_state(r_state) or (self.detector.is_feed_navigation_visible(retry_screen) and r_state not in ("comment_input", "keyboard", "comments", "more_sheet", "share", "likes_list", "tako", "popup", "search", "search_video", "profile", "feed_wrong_tab", "unknown")):
                         self._broadcast_status("Confirmed on video feed ✅")
                         logger.info(f"[Step {step}] Confirmed on video feed after re-check ✅")
                         return True, "feed"
@@ -436,20 +767,41 @@ class SessionRunner:
                     f"[Step {step}] [CRITICAL] Unrecognized screen state detected. "
                     f"Aborting blind navigation. Saved screenshot to {save_path}"
                 )
+                self._report_failure(
+                    category="unrecognized_screen",
+                    summary=f"Unrecognized screen state detected during recovery step {step}.",
+                    severity="critical",
+                    step=f"recover_step_{step}",
+                    screen_image=screen,
+                    detected_state="unknown",
+                    detected_markers=markers,
+                    context={"legacy_screenshot_path": save_path, "step": step},
+                    force=True,
+                )
                 self.safety.trigger_alert("Unrecognized screen state detected.", screen_image=screen)
                 self.stats.state = SessionState.CAPTCHA_HALTED
                 self._broadcast_status(f"CRITICAL: Unrecognized screen state. Saved to {save_path}")
                 return False, "unknown"
 
-            # Closed-Loop Page Layout Decision
-            action_desc = ""
+            # Closed-Loop Page Layout Decision (Platform driver override first, then shared handlers)
+            driver_desc = self.driver.recover_step_action(self, state, markers, screen, step)
+            action_desc = driver_desc or ""
 
-            if state in ("comment_input", "keyboard"):
+            if action_desc:
+                pass
+            elif state in ("comment_input", "keyboard"):
                 action_desc = "Dismissing keyboard and tapping upper dimmed backdrop"
                 self.wda.dismiss_keyboard()
                 self.wda.tap(w * 0.50, h * 0.25)
                 time.sleep(0.4)
                 self.gesture.close_comments_drawer()
+
+            elif state == "more_sheet":
+                action_desc = "Dismissing More options sheet via upper backdrop tap"
+                self.wda.tap(w * 0.50, h * 0.18)
+                time.sleep(0.4)
+                if callable(getattr(self.gesture, "swipe_down_dismiss_sheet", None)):
+                    self.gesture.swipe_down_dismiss_sheet()
 
             elif state == "likes_list":
                 action_desc = "Dismissing likes list modal via upper backdrop tap"
@@ -460,8 +812,10 @@ class SessionRunner:
             elif state == "comments":
                 action_desc = "Closing comment sheet drawer"
                 self.wda.dismiss_keyboard()
-                self.gesture.close_comments_drawer()
-                self.wda.tap(w * 0.50, h * 0.18)
+                if step >= 2 and callable(getattr(self.gesture, "swipe_down_dismiss_sheet", None)):
+                    self.gesture.swipe_down_dismiss_sheet()
+                else:
+                    self.gesture.close_comments_drawer()
 
             elif state == "share":
                 action_desc = "Dismissing share sheet via upper backdrop tap"
@@ -532,9 +886,64 @@ class SessionRunner:
                 elif markers and "profile_tab" in markers:
                     action_desc = f"Own profile tab: Tapping Home tab at ({w * 0.10:.1f}, {h * 0.955:.1f})"
                     self.wda.tap(w * 0.10, h * 0.955)
+                elif step % 2 == 0 and callable(getattr(self.gesture, "swipe_back_edge", None)):
+                    action_desc = "Author profile: Swiping back from left edge"
+                    self.gesture.swipe_back_edge()
                 else:
-                    action_desc = "Author profile: Tapping top-left back chevron at (0.06, 0.073)"
-                    self.wda.tap(w * 0.06, h * 0.073)
+                    action_desc = "Author profile: Tapping top-left back chevron at (0.058, 0.075)"
+                    self.wda.tap(w * 0.058, h * 0.075)
+
+            elif state == "search_video":
+                self.wda.dismiss_keyboard()
+                if step % 2 == 0 and callable(getattr(self.gesture, "swipe_back_edge", None)):
+                    action_desc = "Search video player: Swiping back from left edge"
+                    self.gesture.swipe_back_edge()
+                else:
+                    action_desc = "Search video player: Tapping top-left back chevron at (0.058, 0.075)"
+                    self.wda.tap(w * 0.058, h * 0.075)
+
+            elif state == "ad_page":
+                close_coord = self.detector.find_button_coordinate(
+                    screen,
+                    r"^(done|fertig|готово|close|schließen|закрыть|cancel|abbrechen|x|×|✕)$",
+                    region=(0.0, 0.03, 1.0, 0.14),
+                )
+                if step == 1:
+                    if close_coord:
+                        action_desc = (
+                            f"Ad page: Tapping OCR-detected close button at "
+                            f"({close_coord[0]*w:.1f}, {close_coord[1]*h:.1f})"
+                        )
+                        self.wda.tap(close_coord[0] * w, close_coord[1] * h)
+                    else:
+                        action_desc = "Ad page: Tapping top-left close/done button at (0.075, 0.078)"
+                        self.wda.tap(w * 0.075, h * 0.078)
+                elif step == 2:
+                    action_desc = "Ad page: Dragging in-app browser sheet down & tapping close"
+                    drag_ok = self.wda.press_and_drag_with_velocity(
+                        w * 0.50,
+                        h * 0.09,
+                        w * 0.50,
+                        h * 0.85,
+                        velocity=2400.0,
+                        press_duration=0.02,
+                        hold_duration=0.0,
+                    )
+                    if not drag_ok:
+                        self.wda.swipe(direction="down", x=w * 0.50, y=h * 0.09, velocity=2400.0)
+                    time.sleep(0.25)
+                    self.wda.tap(w * 0.075, h * 0.078)
+                else:
+                    fg = self.wda.is_app_foreground(self.profile.bundle_id)
+                    if fg is False:
+                        action_desc = f"External Safari/App Store ad page: Relaunching {self.profile.display_name}"
+                        self.wda.launch_app(self.profile.bundle_id)
+                    else:
+                        action_desc = "Ad page: Edge-swiping back & tapping top-right close"
+                        if callable(getattr(self.gesture, "swipe_back_edge", None)):
+                            self.gesture.swipe_back_edge()
+                            time.sleep(0.2)
+                        self.wda.tap(w * 0.92, h * 0.078)
 
             elif state == "search":
                 self.wda.dismiss_keyboard()
@@ -548,8 +957,8 @@ class SessionRunner:
                     action_desc = "Discover sheet / overlay: Tapping top-right close 'X' at (0.93, 0.073)"
                     self.wda.tap(w * 0.93, h * 0.073)
                 else:
-                    action_desc = "Search page: Dismissing keyboard and tapping top-left back chevron at (0.06, 0.073)"
-                    self.wda.tap(w * 0.06, h * 0.073)
+                    action_desc = "Search page: Dismissing keyboard and tapping top-left back chevron at (0.058, 0.075)"
+                    self.wda.tap(w * 0.058, h * 0.075)
 
             elif state == "feed_wrong_tab":
                 for_you_coord = self.detector.find_button_coordinate(
@@ -564,7 +973,7 @@ class SessionRunner:
 
             elif state == "popup":
                 btn_coord = self.detector.find_button_coordinate(
-                    screen, r"not now|cancel|dismiss|later|не зараз|отмена|позже"
+                    screen, r"not now|don['’]?t allow|dont allow|cancel|dismiss|later|не зараз|отмена|позже"
                 )
                 if btn_coord:
                     action_desc = f"Modal popup: Tapping OCR-detected dismiss button at ({btn_coord[0]*w:.1f}, {btn_coord[1]*h:.1f})"
@@ -588,11 +997,11 @@ class SessionRunner:
             self._broadcast_status(f"[Step {step}] '{state}': {action_desc}")
             time.sleep(0.8)
 
-            # Closed-Loop Verification: Immediately re-capture screen and verify state transition
-            post_screen = self.device_manager.get_screen()
+            # Closed-Loop Verification: Immediately re-capture fresh screen and verify state transition
+            post_screen = self._fresh_screen_img()
             if post_screen:
                 post_state, post_markers = self.detector.detect_screen_state(post_screen)
-                if post_state == "feed" or (self.detector.is_feed_navigation_visible(post_screen) and post_state not in ("comment_input", "keyboard", "comments", "share", "likes_list", "tako", "popup", "unknown")):
+                if self.driver.is_feed_state(post_state) or (self.detector.is_feed_navigation_visible(post_screen) and post_state not in ("comment_input", "keyboard", "comments", "more_sheet", "share", "likes_list", "tako", "popup", "search", "search_video", "profile", "feed_wrong_tab", "unknown")):
                     self._broadcast_status(f"Successfully recovered from '{state}' to video feed ✅")
                     logger.info(f"[Step {step}] Verified recovery from '{state}' to 'feed' ✅")
                     return True, state
@@ -601,23 +1010,39 @@ class SessionRunner:
 
         # Emergency Fallback after max closed-loop steps on known states
         logger.warning(f"Failed to recover to feed after {max_attempts} closed-loop steps. Executing clean app restart...")
-        self._broadcast_status("Recovery failed: clean restarting TikTok app...")
+        self._broadcast_status(f"Recovery failed: clean restarting {self.profile.display_name} app...")
+        self._report_failure(
+            category="recovery_restart_fallback",
+            summary=f"Failed to recover from '{last_state or 'unknown'}' after {max_attempts} step(s); falling back to app restart.",
+            severity="warning",
+            step="recover_max_attempts",
+            screen_image=last_screen,
+            detected_state=last_state,
+            detected_markers=last_markers,
+            context={"max_attempts": max_attempts},
+        )
         restarted = self.restart_app()
         if restarted:
-            time.sleep(2.0)
-            self.wda.tap(w * 0.10, h * 0.955)
-            time.sleep(1.0)
-            self._tap_for_you_tab()
-            time.sleep(1.2)
+            self.driver.post_restart_to_feed(self)
             final_screen = self.device_manager.get_screen()
             if final_screen:
                 final_state, _ = self.detector.detect_screen_state(final_screen)
-                if final_state == "feed":
+                if self.driver.is_feed_state(final_state):
                     self._broadcast_status("App restart recovered screen to video feed ✅")
                     return True, "feed"
 
         logger.error("Screen could not be recovered to FYP even after app restart. Triggering sentinel alert.")
         curr_screen = self.device_manager.get_screen()
+        self._report_failure(
+            category="recovery_failed",
+            summary="Screen could not be recovered to feed even after app restart.",
+            severity="critical",
+            step="post_restart",
+            screen_image=curr_screen or last_screen,
+            detected_state="unrecoverable",
+            context={"last_state": last_state, "restarted": restarted},
+            force=True,
+        )
         self.safety.trigger_alert("Unrecoverable screen state: cannot return to FYP.", screen_image=curr_screen)
         self.stats.state = SessionState.CAPTCHA_HALTED
         self._broadcast_status("Screen recovery failed: paused for safety 🛡️")
@@ -644,9 +1069,9 @@ class SessionRunner:
         if before_img:
             state, markers = self.detector.detect_screen_state(before_img)
             blocking_states = (
-                "comment_input", "keyboard", "comments", "share", "profile",
+                "comment_input", "keyboard", "comments", "more_sheet", "share", "profile",
                 "likes_list", "popup", "homescreen", "other_tab", "feed_wrong_tab",
-                "tako", "shop", "camera", "sound", "live", "scan"
+                "tako", "shop", "camera", "sound", "live", "scan", "search", "ad_page"
             )
             if state in blocking_states:
                 logger.warning(
@@ -661,6 +1086,7 @@ class SessionRunner:
                 before_sig = self.detector.extract_content_signature(before_img) if before_img else ""
 
         last_reason = "No transition detected"
+        after_img = None
         for attempt in range(1, max_retries + 1):
             if self._stop_event.is_set():
                 return False, "Stopped"
@@ -708,6 +1134,19 @@ class SessionRunner:
             f"All {max_retries} swipe attempts failed. Detecting screen state and initiating recovery to video feed..."
         )
         self._broadcast_status("3 swipe attempts failed. Detecting screen state to return to video feed...")
+        self._report_failure(
+            category="swipe_failed",
+            summary=f"All {max_retries} swipe attempts failed to change video ({last_reason}).",
+            severity="warning",
+            step="swipe_retries_exhausted",
+            screen_image=after_img or before_img,
+            context={
+                "last_reason": last_reason,
+                "before_likes": before_likes,
+                "before_sig": before_sig,
+                "max_retries": max_retries,
+            },
+        )
         recovered, current_state = self.recover_to_feed()
         if recovered:
             self._broadcast_status(f"Recovered from '{current_state}' back to video feed. Retrying swipe...")
@@ -740,9 +1179,26 @@ class SessionRunner:
                 if changed:
                     self._broadcast_status(f"Video changed after recovery [{reason}]")
                     return True, f"Recovered from {current_state} & changed [{reason}]"
+                self._report_failure(
+                    category="swipe_failed",
+                    summary=f"Recovered from '{current_state}' but post-recovery swipe remained unconfirmed ({reason}).",
+                    severity="error",
+                    step="post_recovery_swipe",
+                    screen_image=post_swipe_img or feed_img,
+                    context={"current_state": current_state, "reason": reason},
+                )
                 return False, f"Recovered from {current_state} but swipe unconfirmed [{reason}]"
             return True, f"Recovered from {current_state}"
 
+        self._report_failure(
+            category="swipe_failed",
+            summary=f"Swipe failed and could not recover to feed from '{current_state}'.",
+            severity="error",
+            step="post_recovery_swipe",
+            screen_image=after_img or before_img,
+            detected_state=current_state,
+            context={"current_state": current_state, "last_reason": last_reason},
+        )
         return False, f"Failed to recover to feed from '{current_state}'"
 
     def stop(self):
@@ -769,101 +1225,105 @@ class SessionRunner:
         sy = (screen_img.height / gh) if isinstance(gh, (int, float)) and gh > 0 else 1.0
         return sx, sy
 
-    def _navigate_to_author_profile(self) -> Tuple[bool, Optional[Image.Image]]:
-        """
-        Navigates from FYP video to author profile with closed-loop verification:
-        1. Primary: Horizontal swipe left across the video area.
-        2. Verification: Checks if screen transitioned to 'profile'.
-        3. Fallback for Carousels/Intercepted: If screen remained on 'feed' (carousel/photo mode detected),
-           waits 1.4s animation dwell and taps the author avatar icon once.
-        4. Final Verification: Returns (opened, final_screen).
-        """
-        init_screen = self.device_manager.get_screen()
-        if not init_screen:
+    def _has_unfollowed_button(self, screen: Optional[Image.Image]) -> Tuple[bool, Optional[Tuple[float, float]]]:
+        if not screen:
             return False, None
+        if self.platform == "tiktok":
+            return self.detector.has_pink_follow_button(screen)
+        if hasattr(self.detector, "has_unfollowed_button"):
+            return self.detector.has_unfollowed_button(screen)
+        return self.detector.has_pink_follow_button(screen)
 
-        # Quick check: already on profile?
-        st, _ = self.detector.detect_screen_state(init_screen)
-        if st == "profile":
-            return True, init_screen
+    def _perform_save_action(self) -> bool:
+        """Executes platform-specific Save / Bookmark action."""
+        return bool(self.driver.perform_save(self))
 
-        # Primary Action: Horizontal swipe left across video area
-        self._broadcast_status("Swiping left to open author profile...")
-        self.gesture.swipe_to_profile()
-        time.sleep(random.uniform(1.2, 1.4))
+    def _navigate_to_author_profile(self) -> Tuple[bool, Optional[Image.Image]]:
+        """Navigates from video feed to author profile using active platform driver."""
+        return self.driver.navigate_to_author_profile(self)
 
-        screen1 = self.device_manager.get_screen()
-        if screen1:
-            st1, _ = self.detector.detect_screen_state(screen1)
-            if st1 == "profile":
-                return True, screen1
+    def _exit_author_profile(self, return_to_fyp: bool = True, max_attempts: int = 4) -> bool:
+        """
+        Reliably exits an author profile back to the caller stream (FYP or Search Video Player).
+        Alternates between top-left back chevron tap and left-edge swipe back, verifying via OCR
+        that the screen has actually left 'profile'. Only invokes recover_to_feed() if return_to_fyp=True.
+        """
+        for attempt in range(1, max_attempts + 1):
+            if attempt % 2 == 1:
+                self.gesture.tap_profile_back()
+            elif callable(getattr(self.gesture, "swipe_back_edge", None)):
+                self.gesture.swipe_back_edge()
+            else:
+                self.gesture.tap_profile_back()
+            time.sleep(random.uniform(0.9, 1.2))
 
-        # Fallback: Screen remained on feed (carousel / photo mode or swipe intercepted)
-        self._broadcast_status(
-            "Swipe remained on feed (carousel/photo mode detected). Tapping author avatar fallback..."
-        )
-        logger.info("Swipe did not open profile (screen remained on feed). Tapping author avatar icon fallback...")
-        time.sleep(1.4)  # 1.4s animation dwell for carousel slide transition to settle
+            post_screen = self._fresh_screen_img()
+            if post_screen:
+                st, _ = self.detector.detect_screen_state(post_screen)
+                if st != "profile":
+                    logger.info(f"Exited creator profile cleanly -> state='{st}' (attempt {attempt}/{max_attempts})")
+                    if return_to_fyp and not self.driver.is_feed_state(st):
+                        self.recover_to_feed()
+                    return True
+            else:
+                # Headless / mocked frame without pixels: single back tap attempted
+                break
 
-        curr_screen = screen1 or init_screen
-        avatar_coords = self.detector.find_author_avatar_coords(curr_screen) if curr_screen else None
-        if avatar_coords and curr_screen:
-            scale_x, scale_y = self._get_screen_scale(curr_screen)
-            self.gesture.tap_author_avatar(x=avatar_coords[0] / scale_x, y=avatar_coords[1] / scale_y)
-        else:
-            self.gesture.tap_author_avatar()
-        time.sleep(1.4)
+        if return_to_fyp:
+            recovered, _ = self.recover_to_feed()
+            return recovered
+        return False
 
-        screen2 = self.device_manager.get_screen()
-        if screen2:
-            st2, _ = self.detector.detect_screen_state(screen2)
-            if st2 == "profile":
-                return True, screen2
-
-        return False, screen2
-
-    def _perform_profile_follow_sequence(self, matched_kws: List[str]) -> bool:
+    def _perform_profile_follow_sequence(self, matched_kws: List[str], return_to_fyp: bool = True) -> bool:
         """
         Executes organic author profile visit, watches profile videos, and follows:
-        1. Opens creator profile from FYP via swipe / avatar tap.
+        1. Opens creator profile via swipe / avatar tap.
         2. Verifies author profile screen is open.
         3. Checks if profile is already followed or private.
         4. Taps the first video thumbnail in creator's profile grid.
         5. Watches 1-3 videos with natural human dwell.
         6. Returns to author profile and taps Follow button.
-        7. Verifies button change and returns smoothly to FYP feed.
+        7. Verifies button change and exits back to FYP feed (or Search stream if return_to_fyp=False).
         """
         follow_cfg = self.config.get("follow", {})
-        self._broadcast_status(f"🎯 Matched tags [{', '.join(matched_kws)}]: Visiting author profile...")
-        logger.info(f"Initiating profile visit & follow sequence for matched tags: {matched_kws}")
+        label_kws = ", ".join(matched_kws) if matched_kws else "seed"
+        self._broadcast_status(f"🎯 [{label_kws}]: Visiting author profile...")
+        logger.info(f"Initiating profile visit & follow sequence for [{label_kws}] (return_to_fyp={return_to_fyp})")
 
         # Navigate to author profile with multi-modal fallback
         opened, screen_img = self._navigate_to_author_profile()
 
         if not opened or not screen_img:
-            logger.warning("Could not navigate to author profile. Recovering feed and advancing to next video...")
-            self._broadcast_status("Could not open profile: advancing to next FYP video 👆...")
-            self.recover_to_feed()
-            time.sleep(random.uniform(0.6, 1.0))
-            self.swipe_next_video_verified()
+            logger.warning("Could not navigate to author profile. Advancing to next video...")
+            self._report_failure(
+                category="profile_open_failed",
+                summary=f"Could not navigate to creator profile for [{label_kws}].",
+                severity="warning",
+                step="navigate_to_author_profile",
+                screen_image=screen_img,
+                context={"matched_kws": matched_kws, "return_to_fyp": return_to_fyp},
+            )
+            if return_to_fyp:
+                self._broadcast_status("Could not open profile: advancing to next FYP video 👆...")
+                self.recover_to_feed()
+                time.sleep(random.uniform(0.6, 1.0))
+                self.swipe_next_video_verified()
+            else:
+                self._broadcast_status("Could not open profile in Search stream; continuing...")
             return False
 
         # Check if already followed
         if self.detector.is_already_following_author(screen_img):
             logger.info("Author is already followed. Skipping follow sequence.")
-            self._broadcast_status("Already following this creator. Returning to FYP...")
-            self.gesture.tap_profile_back()
-            time.sleep(random.uniform(0.8, 1.4))
-            self.recover_to_feed()
+            self._broadcast_status("Already following this creator. Returning...")
+            self._exit_author_profile(return_to_fyp=return_to_fyp)
             return False
 
         # Check if private account
         if self.detector.is_private_account(screen_img):
             logger.info("Author profile is private. Skipping follow sequence.")
-            self._broadcast_status("Creator profile is private. Returning to FYP...")
-            self.gesture.tap_profile_back()
-            time.sleep(random.uniform(0.8, 1.4))
-            self.recover_to_feed()
+            self._broadcast_status("Creator profile is private. Returning...")
+            self._exit_author_profile(return_to_fyp=return_to_fyp)
             return False
 
         # Step 4: Watch creator profile videos before following (if configured)
@@ -879,7 +1339,7 @@ class SessionRunner:
             self.gesture.tap_first_profile_video()
             time.sleep(random.uniform(1.2, 1.8))
 
-            post_grid_screen = self.device_manager.get_screen()
+            post_grid_screen = self._fresh_screen_img()
             grid_st, _ = self.detector.detect_screen_state(post_grid_screen) if post_grid_screen else ("unknown", [])
             # Only run video dwell if the screen actually navigated away from profile to a video player
             if grid_st != "profile":
@@ -900,12 +1360,23 @@ class SessionRunner:
                         self.gesture.swipe_next_video()
                         time.sleep(random.uniform(1.0, 1.6))
 
-                # Return from video player back to profile page
-                self.gesture.tap_profile_back()
-                time.sleep(random.uniform(1.0, 1.5))
+                # Return from creator video player back to creator profile page with verification
+                for ret_attempt in range(1, 4):
+                    if ret_attempt % 2 == 1:
+                        self.gesture.tap_profile_back()
+                    elif callable(getattr(self.gesture, "swipe_back_edge", None)):
+                        self.gesture.swipe_back_edge()
+                    else:
+                        self.gesture.tap_profile_back()
+                    time.sleep(random.uniform(0.9, 1.3))
+                    chk = self._fresh_screen_img()
+                    if chk:
+                        chk_st, _ = self.detector.detect_screen_state(chk)
+                        if chk_st == "profile":
+                            break
 
         # Re-capture profile screen to locate follow button
-        profile_screen = self.device_manager.get_screen() or screen_img
+        profile_screen = self._fresh_screen_img() or screen_img
 
         # Step 5: Follow creator on profile page
         coords = self.detector.find_follow_button_coords(profile_screen)
@@ -921,20 +1392,20 @@ class SessionRunner:
         time.sleep(random.uniform(1.2, 1.8))
 
         # Closed-loop verification of follow state
-        post_screen = self.device_manager.get_screen()
+        post_screen = self._fresh_screen_img()
         is_now_followed = self.detector.is_already_following_author(post_screen) if post_screen else False
-        has_pink_still, _ = self.detector.has_pink_follow_button(post_screen) if post_screen else (False, None)
+        has_unfollowed_still, _ = self._has_unfollowed_button(post_screen)
 
-        if not is_now_followed and has_pink_still:
+        if not is_now_followed and has_unfollowed_still:
             logger.info("Follow state unchanged after first tap, retrying with standard action-row coordinates...")
             self._broadcast_status("Retrying Follow button tap...")
             self.gesture.tap_follow_button()
             time.sleep(random.uniform(1.0, 1.5))
-            post_screen = self.device_manager.get_screen()
+            post_screen = self._fresh_screen_img()
             is_now_followed = self.detector.is_already_following_author(post_screen) if post_screen else False
-            has_pink_still, _ = self.detector.has_pink_follow_button(post_screen) if post_screen else (False, None)
+            has_unfollowed_still, _ = self._has_unfollowed_button(post_screen)
 
-        followed_success = is_now_followed or not has_pink_still
+        followed_success = is_now_followed or not has_unfollowed_still
         if followed_success:
             self.stats.follows_count += 1
             self._broadcast_status(
@@ -944,15 +1415,21 @@ class SessionRunner:
         else:
             logger.warning("Follow button tap could not be confirmed.")
             self._broadcast_status("Follow button tap not confirmed.")
+            self._report_failure(
+                category="follow_failed",
+                summary=f"Follow button tap could not be confirmed for [{label_kws}].",
+                severity="warning",
+                step="verify_follow_state",
+                screen_image=post_screen or profile_screen,
+                context={"matched_kws": matched_kws, "follow_coords": coords},
+            )
 
         pause_min = float(self.config.get("probabilities", {}).get("post_action_pause_min_sec", 0.6))
         pause_max = float(self.config.get("probabilities", {}).get("post_action_pause_max_sec", 1.4))
         time.sleep(random.uniform(min(pause_min, pause_max), max(pause_min, pause_max)))
 
-        # Step 6: Return to FYP feed
-        self.gesture.tap_profile_back()
-        time.sleep(random.uniform(0.8, 1.4))
-        self.recover_to_feed()
+        # Step 6: Return reliably to FYP feed (or back to Search video stream)
+        self._exit_author_profile(return_to_fyp=return_to_fyp)
         return followed_success
 
     def test_author_profile(self, auto_return: bool = True) -> Dict[str, Any]:
@@ -974,7 +1451,7 @@ class SessionRunner:
 
         is_following = self.detector.is_already_following_author(screen_img)
         is_private = self.detector.is_private_account(screen_img)
-        has_pink_button, _ = self.detector.has_pink_follow_button(screen_img)
+        has_follow_btn, _ = self._has_unfollowed_button(screen_img)
         coords = self.detector.find_follow_button_coords(screen_img)
         scale_x, scale_y = self._get_screen_scale(screen_img)
         follow_coords_pt = [round(coords[0] / scale_x, 1), round(coords[1] / scale_y, 1)] if coords else None
@@ -984,9 +1461,10 @@ class SessionRunner:
             "opened": True,
             "is_following": is_following,
             "is_private": is_private,
-            "has_pink_button": has_pink_button,
+            "has_pink_button": has_follow_btn,
+            "has_follow_button": has_follow_btn,
             "follow_coords": follow_coords_pt,
-            "message": f"Profile opened (Following: {is_following}, Private: {is_private}, Pink button: {has_pink_button})",
+            "message": f"Profile opened (Following: {is_following}, Private: {is_private}, Follow button: {has_follow_btn})",
         }
 
         if auto_return:
@@ -1013,8 +1491,391 @@ class SessionRunner:
             "message": "Successfully followed creator & returned to FYP" if followed else "Author follow sequence finished without follow (already followed, private, or could not open)",
         }
 
-    def trigger_search_seeding(self, term: Optional[str] = None, videos_to_watch: Optional[int] = None) -> bool:
-        """Manually triggers search seeding for a given query or from configured seed terms."""
+    def _run_periodic_guard(self, context: str = "fyp") -> str:
+        """
+        Lightweight periodic safety guard triggered every N videos instead of every video.
+        Captures 1 screenshot, checks CAPTCHA, dismisses interrupting modals, and recovers
+        off-feed drift (in FYP context) without burning CPU/OCR on normal swipes.
+        Returns: 'ok', 'recovered', or 'captcha_halted'.
+        """
+        try:
+            try:
+                screen_img = self.device_manager.get_screen(force_fresh=True)
+            except TypeError:
+                screen_img = self.device_manager.get_screen()
+
+            if not screen_img:
+                return "ok"
+
+            self._broadcast_status(f"Running periodic safety check ({context.upper()})...")
+            st, markers = self.detector.detect_screen_state(screen_img)
+            marker_text = " ".join(str(m) for m in (markers or [])).lower()
+
+            if "captcha" in marker_text or self.detector.check_for_captcha(screen_img):
+                logger.warning("CAPTCHA / verification detected during periodic guard!")
+                self._report_failure(
+                    category="captcha_detected",
+                    summary=f"CAPTCHA / verification challenge detected during periodic guard ({context}).",
+                    severity="critical",
+                    step=f"periodic_guard_{context}",
+                    screen_image=screen_img,
+                    detected_state="captcha",
+                    detected_markers=markers,
+                    force=True,
+                )
+                self.safety.trigger_alert(
+                    "CAPTCHA / verification challenge detected.", screen_image=screen_img
+                )
+                self.stats.state = SessionState.CAPTCHA_HALTED
+                self._broadcast_status("CAPTCHA detected! Session halted for safety.")
+                self._stop_event.set()
+                return "captcha_halted"
+
+            if st == "popup":
+                w, h = self.gesture.screen_width, self.gesture.screen_height
+                btn_coord = self.detector.find_button_coordinate(
+                    screen_img, r"not now|cancel|dismiss|later|не зараз|отмена|позже"
+                )
+                if btn_coord:
+                    self.wda.tap(btn_coord[0] * w, btn_coord[1] * h)
+                else:
+                    popup_type = markers[0] if markers else "generic_modal"
+                    dx, dy = self.detector.get_dismiss_coordinate(popup_type, int(w), int(h))
+                    self.wda.tap(dx, dy)
+                time.sleep(0.6)
+                return "recovered"
+
+            if st == "ad_page":
+                logger.warning(f"Periodic guard ({context}) detected opened ad page. Closing and returning to feed...")
+                self._broadcast_status("Ad page opened — closing and returning to feed...")
+                self.recover_to_feed()
+                return "recovered"
+
+            if st == "unknown" and self.wda.is_app_foreground(self.profile.bundle_id) is False:
+                logger.warning(f"Periodic guard ({context}): app no longer in foreground; relaunching {self.profile.display_name}...")
+                self.wda.launch_app(self.profile.bundle_id)
+                time.sleep(1.0)
+                self.recover_to_feed()
+                return "recovered"
+
+            if context == "fyp" and not self.driver.is_feed_state(st) and st not in ("unknown", "transition"):
+                logger.warning(f"Periodic FYP guard detected state '{st}'. Recovering to feed...")
+                self._broadcast_status(f"Guard: returning from '{st}' to FYP...")
+                self.recover_to_feed()
+                return "recovered"
+        except Exception as e:
+            logger.debug(f"Periodic guard ({context}) non-fatal error: {e}")
+            self._report_failure(
+                category="guard_error",
+                summary=f"Periodic guard ({context}) raised {type(e).__name__}: {e}",
+                severity="warning",
+                step=f"periodic_guard_{context}",
+                exception=e,
+            )
+
+        return "ok"
+
+    def _watch_and_engage_video(
+        self,
+        source: str = "fyp",
+        seed_term: str = "",
+        is_niche: bool = False,
+        is_ad: bool = False,
+        matched_kws: Optional[List[str]] = None,
+        dwell_override: Optional[Tuple[float, float]] = None,
+        prior_usage: Optional[Dict[str, int]] = None,
+        allow_follow: bool = True,
+        allow_rewatch: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Shared organic video watching & engagement routine used by both Search Seeding
+        streams and Zero-OCR / OCR FYP browsing. Enforces per-account daily safety caps
+        and persists itemized video interactions to SQLite in real time.
+        """
+        probs = self.config.get("probabilities", {})
+        safety_cfg = self.config.get("safety", {})
+        usage = prior_usage or {"videos_watched": 0, "likes_count": 0, "favorites_count": 0, "follows_count": 0}
+        kws = list(matched_kws or [])
+
+        today_videos = usage.get("videos_watched", 0) + self.stats.videos_watched
+        if today_videos >= safety_cfg.get("max_daily_videos", 150):
+            handle_note = f" for @{self.stats.account_handle}" if self.stats.account_handle else ""
+            self._broadcast_status(f"Daily video safety limit reached{handle_note}.")
+            return {"daily_limit_reached": True}
+
+        is_search = source == "search"
+        feed_lbl = self.profile.feed_label
+        self.stats.current_source = "SEARCH" if is_search else feed_lbl
+        self.stats.active_seed_term = seed_term if is_search else ""
+        if is_search and seed_term:
+            self.stats.current_caption = f"[Search: {seed_term}]"
+            self.stats.current_matched_keywords = kws or [seed_term]
+        elif not is_niche:
+            self.stats.current_caption = ""
+            self.stats.current_matched_keywords = []
+
+        # Sample dwell time
+        if is_ad:
+            dwell = self._sample_dwell_time(False, True)
+        elif dwell_override is not None:
+            d_min, d_max = min(dwell_override[0], dwell_override[1]), max(dwell_override[0], dwell_override[1])
+            dwell = round(random.uniform(d_min, d_max), 1)
+        else:
+            dwell = self._sample_dwell_time(is_niche, False)
+
+        did_like = False
+        did_favorite = False
+        did_comment = False
+        did_follow = False
+        did_skip = False
+
+        dwell_start = time.time()
+        if is_search and seed_term:
+            action_desc = f"Searching '{seed_term}' — Watching {feed_lbl} video"
+        elif is_niche and kws:
+            action_desc = f"Watching Niche Video [{', '.join(kws)}]"
+        else:
+            action_desc = f"Watching {feed_lbl} Video"
+
+        while time.time() - dwell_start < dwell:
+            if self._stop_event.is_set():
+                return {"stop": True}
+            while self._pause_event.is_set() and not self._stop_event.is_set():
+                time.sleep(0.4)
+            if self._skip_flag.is_set():
+                self._skip_flag.clear()
+                did_skip = True
+                break
+            remaining = max(0.0, dwell - (time.time() - dwell_start))
+            self.stats.current_dwell_remaining = round(remaining, 1)
+            self._broadcast_status(f"{action_desc} ({remaining:.1f}s remaining)")
+            time.sleep(0.3)
+
+        actual_dwell = round(time.time() - dwell_start, 2)
+        self.stats.videos_watched += 1
+        if is_search:
+            self.stats.search_videos_watched += 1
+            self.stats.niche_matched_count += 1
+        else:
+            self.stats.fyp_videos_watched += 1
+            if is_niche:
+                self.stats.niche_matched_count += 1
+        if is_ad:
+            self.stats.ads_skipped += 1
+
+        use_niche_probs = is_niche or is_search
+
+        # Natural Interactions (Likes, Bookmarks, Comments, Follows) if not an Ad
+        if not is_ad and not self._stop_event.is_set():
+            if use_niche_probs:
+                like_min = float(probs.get("like_niche_min", probs.get("like_niche", 0.35)))
+                like_max = float(probs.get("like_niche_max", probs.get("like_niche", 0.55)))
+            else:
+                like_min = float(probs.get("like_base_min", probs.get("like_base", 0.05)))
+                like_max = float(probs.get("like_base_max", probs.get("like_base", 0.15)))
+            like_threshold = random.uniform(min(like_min, like_max), max(like_min, like_max))
+
+            today_likes = usage.get("likes_count", 0) + self.stats.likes_count
+            if random.random() < like_threshold and today_likes < safety_cfg.get("max_daily_likes", 35):
+                pre_like_img = None
+                if self._is_visual_check_enabled("verify_every_action"):
+                    try:
+                        pre_like_img = self.device_manager.get_screen()
+                    except Exception:
+                        pre_like_img = None
+                dt_min = float(probs.get("double_tap_ratio_min", probs.get("double_tap_ratio", 0.70)))
+                dt_max = float(probs.get("double_tap_ratio_max", probs.get("double_tap_ratio", 0.85)))
+                dt_threshold = random.uniform(min(dt_min, dt_max), max(dt_min, dt_max))
+
+                if random.random() < dt_threshold:
+                    self._broadcast_status("Double-tapping video (Like ❤️)")
+                    self.gesture.double_tap_like()
+                else:
+                    self._broadcast_status("Tapping heart icon (Like ❤️)")
+                    self.gesture.tap_heart_icon()
+                self.stats.likes_count += 1
+                did_like = True
+
+                pause_min = float(probs.get("post_action_pause_min_sec", 0.6))
+                pause_max = float(probs.get("post_action_pause_max_sec", 1.4))
+                time.sleep(random.uniform(min(pause_min, pause_max), max(pause_min, pause_max)))
+                if self._is_visual_check_enabled("verify_every_action") and getattr(self.detector, "action_verifier", None) is not None:
+                    try:
+                        post_like_img = self._fresh_screen_img()
+                        if post_like_img is not None:
+                            act_res = self.detector.action_verifier.verify_like(pre_like_img, post_like_img)
+                            if getattr(self.detector, "visual_tracker", None) is not None:
+                                self.detector.visual_tracker.record_action_check(act_res)
+                            if not act_res.passed:
+                                logger.info(f"[VisualAction] like check inconclusive/failed: {act_res.details}")
+                    except Exception as va_err:
+                        logger.debug(f"Visual like check error: {va_err}")
+
+            # Bookmark / Favorite
+            if use_niche_probs:
+                fav_min = float(probs.get("favorite_niche_min", probs.get("favorite_niche", 0.12)))
+                fav_max = float(probs.get("favorite_niche_max", probs.get("favorite_niche", 0.22)))
+            else:
+                fav_min = float(probs.get("favorite_base_min", probs.get("favorite_base", 0.01)))
+                fav_max = float(probs.get("favorite_base_max", probs.get("favorite_base", 0.04)))
+            fav_threshold = random.uniform(min(fav_min, fav_max), max(fav_min, fav_max))
+
+            today_favorites = usage.get("favorites_count", 0) + self.stats.favorites_count
+            if random.random() < fav_threshold and today_favorites < safety_cfg.get("max_daily_favorites", 15):
+                self._broadcast_status(f"Saving video ({'Save' if self.platform == 'instagram' else 'Favorite'} ⭐)")
+                if self._perform_save_action():
+                    self.stats.favorites_count += 1
+                    did_favorite = True
+                pause_min = float(probs.get("post_action_pause_min_sec", 0.6))
+                pause_max = float(probs.get("post_action_pause_max_sec", 1.4))
+                time.sleep(random.uniform(min(pause_min, pause_max), max(pause_min, pause_max)))
+
+            # View Comment Drawer
+            if use_niche_probs:
+                comm_min = float(probs.get("comment_drawer_niche_min", probs.get("comment_drawer_view_niche", 0.06)))
+                comm_max = float(probs.get("comment_drawer_niche_max", probs.get("comment_drawer_view_niche", 0.15)))
+            else:
+                comm_min = float(probs.get("comment_drawer_base_min", probs.get("comment_drawer_view_base", 0.01)))
+                comm_max = float(probs.get("comment_drawer_base_max", probs.get("comment_drawer_view_base", 0.03)))
+            comm_threshold = random.uniform(min(comm_min, comm_max), max(comm_min, comm_max))
+
+            if random.random() < comm_threshold:
+                opened = self.open_comments_verified()
+                if opened:
+                    self.stats.comments_viewed += 1
+                    did_comment = True
+                    comm_read_min = float(probs.get("comment_read_min_seconds", 3.0))
+                    comm_read_max = float(probs.get("comment_read_max_seconds", 6.5))
+                    read_time = random.uniform(min(comm_read_min, comm_read_max), max(comm_read_min, comm_read_max))
+                    comm_start = time.time()
+                    while time.time() - comm_start < read_time:
+                        if self._stop_event.is_set():
+                            break
+                        time.sleep(0.2)
+                    closed = self.close_comments_verified()
+                    # Post-interaction guard: dismiss any lingering sheet safely
+                    if not closed:
+                        self.wda.dismiss_keyboard()
+                        if callable(getattr(self.gesture, "swipe_down_dismiss_sheet", None)):
+                            self.gesture.swipe_down_dismiss_sheet()
+                            time.sleep(0.5)
+                    if not is_search:
+                        post_comm_screen = self._fresh_screen_img()
+                        if post_comm_screen:
+                            post_st, _ = self.detector.detect_screen_state(post_comm_screen)
+                            if not self.driver.is_feed_state(post_st) and post_st != "unknown":
+                                logger.warning(f"Lingering state '{post_st}' after comment view. Recovering...")
+                                self.recover_to_feed()
+                    pause_min = float(probs.get("post_action_pause_min_sec", 0.6))
+                    pause_max = float(probs.get("post_action_pause_max_sec", 1.4))
+                    time.sleep(random.uniform(min(pause_min, pause_max), max(pause_min, pause_max)))
+                else:
+                    logger.info("Comment drawer could not be verified open via OCR, continuing loop.")
+
+            # Author profile visit & follow sequence
+            follow_cfg = self.config.get("follow", {})
+            if allow_follow and follow_cfg.get("enabled", True) and not self._stop_event.is_set():
+                min_tags = int(follow_cfg.get("min_matched_tags", 2))
+                max_daily_follows = int(safety_cfg.get("max_daily_follows", 15))
+                today_follows = usage.get("follows_count", 0) + self.stats.follows_count
+                under_quota = (
+                    self.stats.follows_count < self.stats.session_follow_target
+                    and today_follows < max_daily_follows
+                )
+                if under_quota:
+                    prob_min = float(follow_cfg.get("follow_probability_min", 0.50))
+                    prob_max = float(follow_cfg.get("follow_probability_max", 0.70))
+                    follow_threshold = random.uniform(min(prob_min, prob_max), max(prob_min, prob_max))
+                    if is_search:
+                        # Spread follow probability naturally across videos inside a search stream
+                        search_follow_prob = min(0.40, follow_threshold * 0.35)
+                        if random.random() < search_follow_prob:
+                            did_follow = self._perform_profile_follow_sequence(
+                                kws or [seed_term or "search"], return_to_fyp=False
+                            )
+                    elif len(kws) >= min_tags and random.random() < follow_threshold:
+                        did_follow = self._perform_profile_follow_sequence(kws, return_to_fyp=True)
+
+            # Occasional re-watch swipe back & micro-flick
+            if allow_rewatch and not self._stop_event.is_set():
+                rewatch_min = float(probs.get("rewatch_swipe_back_min", probs.get("rewatch_swipe_back", 0.02)))
+                rewatch_max = float(probs.get("rewatch_swipe_back_max", probs.get("rewatch_swipe_back", 0.06)))
+                rewatch_prob = random.uniform(min(rewatch_min, rewatch_max), max(rewatch_min, rewatch_max))
+                if random.random() < rewatch_prob:
+                    self._broadcast_status("Rewatching previous video (Swipe back ↩️)")
+                    self.gesture.swipe_previous_video()
+                    time.sleep(random.uniform(3.0, 6.0))
+
+            if not self._stop_event.is_set():
+                flick_min = float(probs.get("micro_flick_min", probs.get("micro_flick", 0.01)))
+                flick_max = float(probs.get("micro_flick_max", probs.get("micro_flick", 0.05)))
+                flick_prob = random.uniform(min(flick_min, flick_max), max(flick_min, flick_max))
+                if random.random() < flick_prob:
+                    self.gesture.micro_flick()
+                    time.sleep(random.uniform(0.4, 0.8))
+
+        # Persist video interaction & session progress to SQLite in real-time
+        if self.db:
+            try:
+                self.db.log_video_interaction(
+                    session_id=self.stats.session_id,
+                    caption=self.stats.current_caption,
+                    matched_keywords=kws,
+                    is_niche=use_niche_probs,
+                    is_ad=is_ad,
+                    is_live=False,
+                    dwell_time_seconds=actual_dwell,
+                    action_liked=did_like,
+                    action_favorited=did_favorite,
+                    action_comment_viewed=did_comment,
+                    action_followed=did_follow,
+                    action_skipped_early=did_skip,
+                    source=source,
+                    seed_term=seed_term,
+                )
+                self.db.update_session_progress(
+                    session_id=self.stats.session_id,
+                    duration_seconds=self.stats.duration_seconds,
+                    videos_watched=self.stats.videos_watched,
+                    likes_count=self.stats.likes_count,
+                    favorites_count=self.stats.favorites_count,
+                    comments_viewed=self.stats.comments_viewed,
+                    follows_count=self.stats.follows_count,
+                    ads_skipped=self.stats.ads_skipped,
+                    lives_skipped=self.stats.lives_skipped,
+                    niche_matched_count=self.stats.niche_matched_count,
+                    state=self.stats.state.value if hasattr(self.stats.state, "value") else str(self.stats.state),
+                    search_videos_watched=self.stats.search_videos_watched,
+                    fyp_videos_watched=self.stats.fyp_videos_watched,
+                    search_blocks_completed=self.stats.search_blocks_completed,
+                    warming_stage=self.stats.warming_stage,
+                )
+            except Exception as e:
+                logger.error(f"Error persisting video interaction: {e}")
+
+        return {
+            "liked": did_like,
+            "favorited": did_favorite,
+            "commented": did_comment,
+            "followed": did_follow,
+            "skipped": did_skip,
+            "dwell": actual_dwell,
+            "captcha_halted": self.stats.state == SessionState.CAPTCHA_HALTED,
+        }
+
+    def trigger_search_seeding(
+        self,
+        term: Optional[str] = None,
+        videos_to_watch: Optional[int] = None,
+        dwell_min_sec: Optional[float] = None,
+        dwell_max_sec: Optional[float] = None,
+        video_handler: Optional[Callable[[int, int, str], Dict[str, Any]]] = None,
+        periodic_guard: Optional[Callable[[], str]] = None,
+        guard_every_min: int = 6,
+        guard_every_max: int = 10,
+        max_duration_sec: Optional[float] = None,
+    ) -> bool:
+        """Triggers search seeding for a given query or from configured seed terms."""
         query = term
         if not query:
             if self.trainer.seed_terms:
@@ -1024,14 +1885,14 @@ class SessionRunner:
 
         niche_cfg = self.config.get("niche", {})
         if videos_to_watch is None:
-            seed_min = int(niche_cfg.get("seed_videos_min", 2))
-            seed_max = int(niche_cfg.get("seed_videos_max", niche_cfg.get("seed_videos_per_term", 4)))
+            seed_min = int(niche_cfg.get("seed_videos_min", 6))
+            seed_max = int(niche_cfg.get("seed_videos_max", niche_cfg.get("seed_videos_per_term", 8)))
             actual_count = random.randint(min(seed_min, seed_max), max(seed_min, seed_max))
         else:
             actual_count = videos_to_watch
 
-        dwell_min = float(niche_cfg.get("seed_video_dwell_min_sec", 7.0))
-        dwell_max = float(niche_cfg.get("seed_video_dwell_max_sec", 15.0))
+        dwell_min = float(dwell_min_sec if dwell_min_sec is not None else niche_cfg.get("seed_video_dwell_min_sec", 9.0))
+        dwell_max = float(dwell_max_sec if dwell_max_sec is not None else niche_cfg.get("seed_video_dwell_max_sec", 18.0))
 
         # If not already running a main session, reset stop event so manual seeding can run
         if self.stats.state != SessionState.RUNNING:
@@ -1042,8 +1903,8 @@ class SessionRunner:
         screen = self.device_manager.get_screen()
         if screen:
             st, _ = self.detector.detect_screen_state(screen)
-            if st != "feed" and not self.detector.is_feed_navigation_visible(screen):
-                self._broadcast_status(f"Pre-seeding guard: Recovering from '{st}' to FYP feed...")
+            if not self.driver.is_feed_state(st) and st != "search" and not self.detector.is_feed_navigation_visible(screen):
+                self._broadcast_status(f"Pre-seeding guard: Recovering from '{st}' to feed...")
                 self.recover_to_feed()
 
         try:
@@ -1053,24 +1914,44 @@ class SessionRunner:
         except Exception:
             pass
 
-        self._broadcast_status(f"Triggering niche search: '{query}'")
-        success = self.trainer.perform_search_seeding(
-            client=self.wda,
-            gesture=self.gesture,
-            term=query,
-            videos_to_watch=actual_count,
-            dwell_min_sec=dwell_min,
-            dwell_max_sec=dwell_max,
-            on_progress=lambda msg: self._broadcast_status(msg),
-            stop_checker=lambda: self._stop_event.is_set(),
-            device_manager=self.device_manager,
-            detector=self.detector,
-            recover_to_feed_fn=self.recover_to_feed,
-        )
+        self._broadcast_status(f"Triggering niche search: '{query}'", current_source="SEARCH", active_seed_term=query)
+        probs = self.config.get("probabilities", {})
+        post_min = float(probs.get("post_swipe_pause_min_sec", 0.7))
+        post_max = float(probs.get("post_swipe_pause_max_sec", 1.5))
+
+        call_kwargs: Dict[str, Any] = {
+            "client": self.wda,
+            "gesture": self.gesture,
+            "term": query,
+            "videos_to_watch": actual_count,
+            "dwell_min_sec": dwell_min,
+            "dwell_max_sec": dwell_max,
+            "on_progress": lambda msg: self._broadcast_status(msg),
+            "stop_checker": lambda: self._stop_event.is_set(),
+            "device_manager": self.device_manager,
+            "detector": self.detector,
+            "recover_to_feed_fn": self.recover_to_feed,
+            "failure_reporter": self._report_failure,
+        }
+        if video_handler is not None:
+            call_kwargs["video_handler"] = video_handler
+            call_kwargs["periodic_guard"] = periodic_guard
+            call_kwargs["guard_every_min"] = guard_every_min
+            call_kwargs["guard_every_max"] = guard_every_max
+            call_kwargs["max_duration_sec"] = max_duration_sec
+            call_kwargs["post_swipe_pause_range"] = (post_min, post_max)
+
+        success = self.trainer.perform_search_seeding(**call_kwargs)
+        self.stats.current_source = self.profile.feed_label
+        self.stats.active_seed_term = ""
+
         if success:
-            self.stats.videos_watched += actual_count
-            self.stats.likes_count += 1
-            self.stats.niche_matched_count += actual_count
+            if video_handler is None:
+                # Legacy / standalone manual Test Search summary counters
+                self.stats.videos_watched += actual_count
+                self.stats.search_videos_watched += actual_count
+                self.stats.likes_count += 1
+                self.stats.niche_matched_count += actual_count
             self._broadcast_status(f"Search seeding for '{query}' complete!")
         elif self._stop_event.is_set():
             self._broadcast_status(f"Search seeding for '{query}' stopped by user.")
@@ -1103,9 +1984,67 @@ class SessionRunner:
 
         return float(round(sample, 1))
 
+    def _run_ocr_fyp_video(self, prior_usage: Dict[str, int]) -> bool:
+        """
+        Runs a single FYP video with full VisionOCR caption matching, ad detection,
+        author profile follows, and OCR-verified swipe. Returns False if stopped/capped.
+        """
+        is_niche = False
+        is_ad = False
+        matched_kws: List[str] = []
+        try:
+            time.sleep(0.5)
+            screen_img = self.device_manager.get_screen()
+            if screen_img:
+                st, _ = self.detector.detect_screen_state(screen_img)
+                if not self.driver.is_feed_state(st) and st != "unknown":
+                    logger.warning(f"Screen state '{st}' detected before dwell. Recovering to FYP feed...")
+                    self._broadcast_status(f"Pre-dwell guard: returning from '{st}' to FYP...")
+                    self.recover_to_feed()
+                    screen_img = self.device_manager.get_screen()
+
+            if screen_img:
+                caption, full_text = self.ocr.extract_full_content(screen_img)
+                is_ad = self.detector.is_sponsored(caption) or self.detector.is_sponsored(full_text)
+                _, matched_kws = self.trainer.evaluate_relevance(caption)
+                if not matched_kws and full_text:
+                    _, matched_kws = self.trainer.evaluate_relevance(full_text)
+
+                is_niche = len(matched_kws) > 0
+                self.stats.current_caption = caption[:100] if caption else full_text[:100]
+                self.stats.current_matched_keywords = matched_kws
+                if is_niche:
+                    logger.info(f"Niche matched: {matched_kws}")
+                    self._broadcast_status(f"🎯 Niche match: [{', '.join(matched_kws)}]")
+        except Exception as e:
+            logger.debug(f"OCR error during loop: {e}")
+
+        outcome = self._watch_and_engage_video(
+            source="fyp",
+            seed_term="",
+            is_niche=is_niche,
+            is_ad=is_ad,
+            matched_kws=matched_kws,
+            dwell_override=None,
+            prior_usage=prior_usage,
+            allow_follow=True,
+            allow_rewatch=True,
+        )
+        if outcome.get("daily_limit_reached") or outcome.get("stop") or outcome.get("captcha_halted"):
+            return False
+        if self._stop_event.is_set():
+            return False
+
+        self.swipe_next_video_verified()
+        probs = self.config.get("probabilities", {})
+        post_swipe_min = float(probs.get("post_swipe_pause_min_sec", 0.8))
+        post_swipe_max = float(probs.get("post_swipe_pause_max_sec", 1.8))
+        time.sleep(random.uniform(min(post_swipe_min, post_swipe_max), max(post_swipe_min, post_swipe_max)))
+        return True
+
     def _run_loop(self, duration_minutes: Optional[int]):
-        logger.info("Initializing TikTok session loop...")
-        self._broadcast_status("Connecting to iPhone & Launching TikTok...")
+        logger.info(f"Initializing {self.profile.display_name} session loop...")
+        self._broadcast_status(f"Connecting to iPhone & Launching {self.profile.display_name}...")
 
         # 1. Ensure WDA connection, anti-freeze settings, and fetch screen dimensions
         try:
@@ -1119,8 +2058,7 @@ class SessionRunner:
             w, h = self.wda.get_window_size()
             self.gesture.screen_width = w
             self.gesture.screen_height = h
-        except Exception as e:
-            # Fallback auto-discovery attempt
+        except Exception:
             try:
                 self.device_manager.check_connection()
                 self.wda = self.device_manager.client
@@ -1132,12 +2070,17 @@ class SessionRunner:
                 self.gesture.screen_height = h
             except Exception as e2:
                 logger.error(f"Cannot initialize WDA session: {e2}")
+                self._report_failure(
+                    category="wda_connection_failed",
+                    summary=f"Cannot initialize WDA session: {e2}",
+                    severity="critical",
+                    step="wda_init",
+                    exception=e2,
+                    force=True,
+                )
                 self.stats.state = SessionState.STOPPED
                 self._broadcast_status(f"Error connecting to iPhone: {e2}")
                 return
-
-        # 2. Launch / ensure TikTok is active with OCR verification
-        self.ensure_app_open()
 
         start_ts = time.time()
         elapsed = 0
@@ -1151,276 +2094,126 @@ class SessionRunner:
             except Exception as e:
                 logger.debug(f"Could not fetch prior daily usage: {e}")
 
+        has_warming_cfg = isinstance(self.config.get("warming"), dict)
+        warming_cfg = self.config.get("warming") or {}
+        warming_mode = warming_cfg.get("mode", "search_first") if has_warming_cfg else "legacy_ocr"
+        fyp_ocr_enabled = (
+            bool(warming_cfg.get("fyp_ocr_enabled", False))
+            if has_warming_cfg
+            else bool(self.config.get("vision", {}).get("enabled", True))
+        )
+
+        loop_exception: Optional[BaseException] = None
         try:
-            # 3. Schedule randomized niche searches during the session (if enabled)
+            # 2. Launch / ensure target app is active with OCR verification
+            app_opened = self.ensure_app_open()
+            if not app_opened or self._stop_event.is_set():
+                if not self._stop_event.is_set():
+                    self._broadcast_status(
+                        f"Could not confirm {self.profile.display_name} open; stopping before swiping."
+                    )
+                return
+
+            if not self.driver.prepare_session_feed(self):
+                if not self._stop_event.is_set():
+                    self._broadcast_status(
+                        f"Could not confirm {self.profile.display_name} full-screen video; stopping before swiping."
+                    )
+                return
             niche_cfg = self.config.get("niche", {})
-            seed_search_enabled = bool(niche_cfg.get("seed_search_enabled", False))
-            target_searches = 0
-            if seed_search_enabled and self.trainer.seed_terms:
-                s_min = int(niche_cfg.get("searches_per_session_min", 0))
-                s_max = int(niche_cfg.get("searches_per_session_max", 2))
-                target_searches = random.randint(min(s_min, s_max), max(s_min, s_max))
-
-            searches_completed = 0
-            used_seed_terms: list[str] = []
+            used_seed_terms: List[str] = []
             fyp_videos_since_last_search = 0
+            fyp_videos_since_guard = 0
+            consecutive_off_feed_fast = 0
 
-            init_delay_min = int(niche_cfg.get("search_initial_delay_min", 5))
-            init_delay_max = int(niche_cfg.get("search_initial_delay_max", 10))
-            cooldown_min = int(niche_cfg.get("search_cooldown_min", 8))
-            cooldown_max = int(niche_cfg.get("search_cooldown_max", 15))
+            fyp_guard_min = int(warming_cfg.get("fyp_guard_every_min_videos", 5))
+            fyp_guard_max = int(warming_cfg.get("fyp_guard_every_max_videos", 8))
+            next_fyp_guard = random.randint(min(fyp_guard_min, fyp_guard_max), max(fyp_guard_min, fyp_guard_max))
 
-            next_search_target = (
-                random.randint(min(init_delay_min, init_delay_max), max(init_delay_min, init_delay_max))
-                if target_searches > 0
-                else 999999
-            )
-            if target_searches > 0:
+            srch_guard_min = int(warming_cfg.get("search_guard_every_min_videos", 6))
+            srch_guard_max = int(warming_cfg.get("search_guard_every_max_videos", 10))
+
+            if warming_mode == "search_first":
+                completed_sessions = 0
+                if self.db and hasattr(self.db, "get_completed_session_count"):
+                    try:
+                        completed_sessions = self.db.get_completed_session_count(account_id=self.stats.account_id)
+                    except Exception:
+                        completed_sessions = 0
+
+                stage = WarmingStrategyResolver.resolve(self.config, completed_sessions)
+                session_plan = WarmingStrategyResolver.compute_session_plan(stage, duration_minutes, self.config)
+                self.stats.warming_stage = stage.stage_id
+
+                seed_search_enabled = bool(niche_cfg.get("seed_search_enabled", True))
+                target_search_blocks = session_plan["target_search_blocks"] if (seed_search_enabled and self.trainer.seed_terms) else 0
+                target_search_seconds = session_plan["target_search_seconds"]
+                search_seconds_spent = 0.0
+                searches_completed = 0
+                next_search_target = session_plan["warmup_fyp_videos"] if target_search_blocks > 0 else 999999
+
                 logger.info(
-                    f"Session scheduled with {target_searches} niche search(es). "
-                    f"First search scheduled after {next_search_target} FYP videos."
+                    f"Search-First warming [{stage.label}] ({int(stage.search_time_ratio * 100)}% Search / "
+                    f"{100 - int(stage.search_time_ratio * 100)}% FYP, fyp_ocr={fyp_ocr_enabled}). "
+                    f"Plan: {target_search_blocks} search block(s), warmup {next_search_target} FYP video(s)."
                 )
             else:
-                logger.info("Session scheduled with 0 niche searches (pure organic FYP).")
+                stage = None
+                session_plan = None
+                seed_search_enabled = bool(niche_cfg.get("seed_search_enabled", False))
+                target_search_blocks = 0
+                if seed_search_enabled and self.trainer.seed_terms:
+                    s_min = int(niche_cfg.get("searches_per_session_min", 0))
+                    s_max = int(niche_cfg.get("searches_per_session_max", 2))
+                    target_search_blocks = random.randint(min(s_min, s_max), max(s_min, s_max))
+                target_search_seconds = 0
+                search_seconds_spent = 0.0
+                searches_completed = 0
+                init_delay_min = int(niche_cfg.get("search_initial_delay_min", 5))
+                init_delay_max = int(niche_cfg.get("search_initial_delay_max", 10))
+                cooldown_min = int(niche_cfg.get("search_cooldown_min", 8))
+                cooldown_max = int(niche_cfg.get("search_cooldown_max", 15))
+                next_search_target = (
+                    random.randint(min(init_delay_min, init_delay_max), max(init_delay_min, init_delay_max))
+                    if target_search_blocks > 0
+                    else 999999
+                )
 
             # Main Browsing Loop
             while not self._stop_event.is_set():
-                # Check pause state
                 while self._pause_event.is_set():
                     if self._stop_event.is_set():
                         break
                     time.sleep(0.5)
 
-                # Check duration limit
                 elapsed = int(time.time() - start_ts)
                 self.stats.duration_seconds = elapsed
                 if max_duration_sec and elapsed >= max_duration_sec:
                     self._broadcast_status("Session reached target duration.")
                     break
 
-                # Check daily safety caps (per account across today's sessions)
                 today_videos = prior_usage.get("videos_watched", 0) + self.stats.videos_watched
                 if today_videos >= safety_cfg.get("max_daily_videos", 150):
                     handle_note = f" for @{self.stats.account_handle}" if self.stats.account_handle else ""
                     self._broadcast_status(f"Daily video safety limit reached{handle_note}.")
                     break
 
-                # Vision & Niche Detection (enabled by default)
-                enable_ocr = self.config.get("vision", {}).get("enabled", True)
-                is_niche = False
-                is_ad = False
-                matched_kws = []
-                if enable_ocr:
-                    try:
-                        # Allow video frame & caption to render after swipe
-                        time.sleep(0.5)
-                        screen_img = self.device_manager.get_screen()
-                        if screen_img:
-                            # Pre-dwell guard: ensure we are on clean FYP before dwelling
-                            st, markers = self.detector.detect_screen_state(screen_img)
-                            if st not in ("feed", "unknown"):
-                                logger.warning(f"Screen state '{st}' detected before dwell. Recovering to FYP feed...")
-                                self._broadcast_status(f"Pre-dwell guard: returning from '{st}' to FYP...")
-                                self.recover_to_feed()
-                                screen_img = self.device_manager.get_screen()
-
-                        if screen_img:
-                            caption, full_text = self.ocr.extract_full_content(screen_img)
-                            is_ad = self.detector.is_sponsored(caption) or self.detector.is_sponsored(full_text)
-                            
-                            # Evaluate relevance: check caption first, then full screen text (titles/stickers)
-                            _, matched_kws = self.trainer.evaluate_relevance(caption)
-                            if not matched_kws and full_text:
-                                _, matched_kws = self.trainer.evaluate_relevance(full_text)
-
-                            is_niche = len(matched_kws) > 0
-                            self.stats.current_caption = caption[:100] if caption else full_text[:100]
-                            self.stats.current_matched_keywords = matched_kws
-
-                            if is_niche:
-                                logger.info(f"Niche matched: {matched_kws}")
-                                self._broadcast_status(f"🎯 Niche match: [{', '.join(matched_kws)}]")
-                    except Exception as e:
-                        logger.debug(f"OCR error during loop: {e}")
-
-                # Track actions taken on this video
-                did_like = False
-                did_favorite = False
-                did_comment = False
-                did_follow = False
-                did_skip = False
-
-                # Calculate Dwell Time (natural human curve: e.g. 6 to 18 seconds)
-                dwell = self._sample_dwell_time(is_niche, is_ad)
-                dwell_start = time.time()
-
-                action_desc = f"Watching Niche Video [{', '.join(matched_kws)}]" if is_niche else "Watching FYP Video"
-                while time.time() - dwell_start < dwell:
-                    if self._stop_event.is_set():
-                        break
-                    if self._skip_flag.is_set():
-                        self._skip_flag.clear()
-                        did_skip = True
-                        break
-                    remaining = max(0.0, dwell - (time.time() - dwell_start))
-                    self.stats.current_dwell_remaining = round(remaining, 1)
-                    self._broadcast_status(f"{action_desc} ({remaining:.1f}s remaining)")
-                    time.sleep(0.3)
-
-                actual_dwell = round(time.time() - dwell_start, 2)
-                self.stats.videos_watched += 1
-                if is_niche:
-                    self.stats.niche_matched_count += 1
-                if is_ad:
-                    self.stats.ads_skipped += 1
-
-                # Step 7: Natural Interactions (Likes, Comments, Bookmarks) if not an Ad
-                if not is_ad and not self._stop_event.is_set():
-                    # Like probability sampled from configured range
-                    if is_niche:
-                        like_min = float(probs.get("like_niche_min", probs.get("like_niche", 0.35)))
-                        like_max = float(probs.get("like_niche_max", probs.get("like_niche", 0.55)))
-                    else:
-                        like_min = float(probs.get("like_base_min", probs.get("like_base", 0.05)))
-                        like_max = float(probs.get("like_base_max", probs.get("like_base", 0.15)))
-                    like_threshold = random.uniform(min(like_min, like_max), max(like_min, like_max))
-
-                    today_likes = prior_usage.get("likes_count", 0) + self.stats.likes_count
-                    if random.random() < like_threshold and today_likes < safety_cfg.get("max_daily_likes", 35):
-                        # Randomized double-tap vs icon ratio
-                        dt_min = float(probs.get("double_tap_ratio_min", probs.get("double_tap_ratio", 0.70)))
-                        dt_max = float(probs.get("double_tap_ratio_max", probs.get("double_tap_ratio", 0.85)))
-                        dt_threshold = random.uniform(min(dt_min, dt_max), max(dt_min, dt_max))
-
-                        if random.random() < dt_threshold:
-                            self._broadcast_status("Double-tapping video (Like ❤️)")
-                            self.gesture.double_tap_like()
-                        else:
-                            self._broadcast_status("Tapping heart icon (Like ❤️)")
-                            self.gesture.tap_heart_icon()
-                        self.stats.likes_count += 1
-                        did_like = True
-
-                        pause_min = float(probs.get("post_action_pause_min_sec", 0.6))
-                        pause_max = float(probs.get("post_action_pause_max_sec", 1.4))
-                        time.sleep(random.uniform(min(pause_min, pause_max), max(pause_min, pause_max)))
-
-                    # Bookmark / Favorite probability sampled from configured range
-                    if is_niche:
-                        fav_min = float(probs.get("favorite_niche_min", probs.get("favorite_niche", 0.12)))
-                        fav_max = float(probs.get("favorite_niche_max", probs.get("favorite_niche", 0.22)))
-                    else:
-                        fav_min = float(probs.get("favorite_base_min", probs.get("favorite_base", 0.01)))
-                        fav_max = float(probs.get("favorite_base_max", probs.get("favorite_base", 0.04)))
-                    fav_threshold = random.uniform(min(fav_min, fav_max), max(fav_min, fav_max))
-
-                    today_favorites = prior_usage.get("favorites_count", 0) + self.stats.favorites_count
-                    if random.random() < fav_threshold and today_favorites < safety_cfg.get("max_daily_favorites", 15):
-                        self._broadcast_status("Bookmarking video (Favorite ⭐)")
-                        self.gesture.tap_bookmark_icon()
-                        self.stats.favorites_count += 1
-                        did_favorite = True
-                        pause_min = float(probs.get("post_action_pause_min_sec", 0.6))
-                        pause_max = float(probs.get("post_action_pause_max_sec", 1.4))
-                        time.sleep(random.uniform(min(pause_min, pause_max), max(pause_min, pause_max)))
-
-                    # View Comment Drawer probability sampled from configured range
-                    if is_niche:
-                        comm_min = float(probs.get("comment_drawer_niche_min", probs.get("comment_drawer_view_niche", 0.06)))
-                        comm_max = float(probs.get("comment_drawer_niche_max", probs.get("comment_drawer_view_niche", 0.15)))
-                    else:
-                        comm_min = float(probs.get("comment_drawer_base_min", probs.get("comment_drawer_view_base", 0.01)))
-                        comm_max = float(probs.get("comment_drawer_base_max", probs.get("comment_drawer_view_base", 0.03)))
-                    comm_threshold = random.uniform(min(comm_min, comm_max), max(comm_min, comm_max))
-
-                    if random.random() < comm_threshold:
-                        opened = self.open_comments_verified()
-                        if opened:
-                            self.stats.comments_viewed += 1
-                            did_comment = True
-                            # Read comments with configured duration range
-                            comm_read_min = float(probs.get("comment_read_min_seconds", 3.0))
-                            comm_read_max = float(probs.get("comment_read_max_seconds", 6.5))
-                            read_time = random.uniform(min(comm_read_min, comm_read_max), max(comm_read_min, comm_read_max))
-                            comm_start = time.time()
-                            while time.time() - comm_start < read_time:
-                                if self._stop_event.is_set():
-                                    break
-                                time.sleep(0.2)
-                            self.close_comments_verified()
-                            # Post-interaction guard: ensure comment sheet or keyboard is not lingering
-                            post_comm_screen = self.device_manager.get_screen()
-                            if post_comm_screen:
-                                post_st, _ = self.detector.detect_screen_state(post_comm_screen)
-                                if post_st not in ("feed", "unknown"):
-                                    logger.warning(f"Lingering state '{post_st}' after comment view. Recovering...")
-                                    self.recover_to_feed()
-                            pause_min = float(probs.get("post_action_pause_min_sec", 0.6))
-                            pause_max = float(probs.get("post_action_pause_max_sec", 1.4))
-                            time.sleep(random.uniform(min(pause_min, pause_max), max(pause_min, pause_max)))
-                        else:
-                            logger.info("Comment drawer could not be verified open via OCR, continuing loop.")
-
-                    # Author profile visit & follow sequence (if 2+ tags matched and under session quota)
-                    follow_cfg = self.config.get("follow", {})
-                    if follow_cfg.get("enabled", True) and not self._stop_event.is_set():
-                        min_tags = int(follow_cfg.get("min_matched_tags", 2))
-                        max_daily_follows = int(safety_cfg.get("max_daily_follows", 15))
-                        today_follows = prior_usage.get("follows_count", 0) + self.stats.follows_count
-                        if (
-                            len(matched_kws) >= min_tags
-                            and self.stats.follows_count < self.stats.session_follow_target
-                            and today_follows < max_daily_follows
-                        ):
-                            prob_min = float(follow_cfg.get("follow_probability_min", 0.50))
-                            prob_max = float(follow_cfg.get("follow_probability_max", 0.70))
-                            follow_threshold = random.uniform(min(prob_min, prob_max), max(prob_min, prob_max))
-                            if random.random() < follow_threshold:
-                                follow_ok = self._perform_profile_follow_sequence(matched_kws)
-                                if follow_ok:
-                                    did_follow = True
-
-                # Persist video interaction & progress to SQLite in real-time
-                if self.db:
-                    try:
-                        self.db.log_video_interaction(
-                            session_id=self.stats.session_id,
-                            caption=self.stats.current_caption,
-                            matched_keywords=matched_kws,
-                            is_niche=is_niche,
-                            is_ad=is_ad,
-                            is_live=False,
-                            dwell_time_seconds=actual_dwell,
-                            action_liked=did_like,
-                            action_favorited=did_favorite,
-                            action_comment_viewed=did_comment,
-                            action_followed=did_follow,
-                            action_skipped_early=did_skip,
-                        )
-                        self.db.update_session_progress(
-                            session_id=self.stats.session_id,
-                            duration_seconds=self.stats.duration_seconds,
-                            videos_watched=self.stats.videos_watched,
-                            likes_count=self.stats.likes_count,
-                            favorites_count=self.stats.favorites_count,
-                            comments_viewed=self.stats.comments_viewed,
-                            follows_count=self.stats.follows_count,
-                            ads_skipped=self.stats.ads_skipped,
-                            lives_skipped=self.stats.lives_skipped,
-                            niche_matched_count=self.stats.niche_matched_count,
-                            state=self.stats.state.value if hasattr(self.stats.state, "value") else str(self.stats.state),
-                        )
-                    except Exception as e:
-                        logger.error(f"Error persisting video interaction: {e}")
-
-                fyp_videos_since_last_search += 1
-
-                # Check if scheduled randomized niche search should trigger
+                # Check if Search Seeding block should trigger
+                time_for_search = False
                 if (
-                    searches_completed < target_searches
+                    searches_completed < target_search_blocks
                     and fyp_videos_since_last_search >= next_search_target
+                    and self.trainer.seed_terms
                     and not self._stop_event.is_set()
                 ):
+                    if warming_mode == "search_first" and stage is not None:
+                        enough_session_time = (max_duration_sec is None) or ((max_duration_sec - elapsed) >= 35)
+                        under_search_budget = (max_duration_sec is None) or (searches_completed == 0) or (search_seconds_spent < target_search_seconds)
+                        time_for_search = enough_session_time and under_search_budget
+                    else:
+                        time_for_search = True
+
+                if time_for_search:
                     available_terms = [t for t in self.trainer.seed_terms if t not in used_seed_terms]
                     if not available_terms:
                         used_seed_terms.clear()
@@ -1428,52 +2221,213 @@ class SessionRunner:
                     seed_term = random.choice(available_terms) if available_terms else random.choice(self.trainer.seed_terms)
                     used_seed_terms.append(seed_term)
 
-                    seed_min = int(niche_cfg.get("seed_videos_min", 2))
-                    seed_max = int(niche_cfg.get("seed_videos_max", niche_cfg.get("seed_videos_per_term", 4)))
-                    seed_count = random.randint(min(seed_min, seed_max), max(seed_min, seed_max))
+                    if warming_mode == "search_first" and stage is not None and session_plan is not None:
+                        seed_count = random.randint(stage.videos_per_term_min, stage.videos_per_term_max)
+                        self._broadcast_status(
+                            f"Search block ({searches_completed + 1}/{target_search_blocks}): '{seed_term}'",
+                            current_source="SEARCH",
+                            active_seed_term=seed_term,
+                        )
+                        remaining_session_budget = (max_duration_sec - elapsed) if max_duration_sec else None
+                        remaining_search_budget = max(45.0, target_search_seconds - search_seconds_spent) if max_duration_sec else None
+                        block_budget = (
+                            min(remaining_search_budget, max(35.0, remaining_session_budget))
+                            if (remaining_search_budget is not None and remaining_session_budget is not None)
+                            else None
+                        )
 
-                    self._broadcast_status(
-                        f"Random niche search ({searches_completed + 1}/{target_searches}): '{seed_term}'"
-                    )
-                    self.trigger_search_seeding(term=seed_term, videos_to_watch=seed_count)
-                    searches_completed += 1
-                    fyp_videos_since_last_search = 0
-                    next_search_target = random.randint(min(cooldown_min, cooldown_max), max(cooldown_min, cooldown_max))
+                        def _search_video_handler(v_idx: int, total_v: int, active_t: str) -> Dict[str, Any]:
+                            self.stats.duration_seconds = int(time.time() - start_ts)
+                            return self._watch_and_engage_video(
+                                source="search",
+                                seed_term=active_t,
+                                is_niche=True,
+                                is_ad=False,
+                                matched_kws=[active_t],
+                                dwell_override=(stage.search_dwell_min_sec, stage.search_dwell_max_sec),
+                                prior_usage=prior_usage,
+                                allow_follow=True,
+                                allow_rewatch=(v_idx > 0),
+                            )
 
-                    # Seeding recovers to clean FYP feed automatically; skip normal next swipe
+                        block_start = time.time()
+                        search_ok = self.trigger_search_seeding(
+                            term=seed_term,
+                            videos_to_watch=seed_count,
+                            dwell_min_sec=stage.search_dwell_min_sec,
+                            dwell_max_sec=stage.search_dwell_max_sec,
+                            video_handler=_search_video_handler,
+                            periodic_guard=lambda: self._run_periodic_guard(context="search"),
+                            guard_every_min=srch_guard_min,
+                            guard_every_max=srch_guard_max,
+                            max_duration_sec=block_budget,
+                        )
+                        search_seconds_spent += (time.time() - block_start)
+                        searches_completed += 1
+                        self.stats.search_blocks_completed += 1
+                        fyp_videos_since_last_search = 0
+                        next_search_target = random.randint(
+                            session_plan["interlude_fyp_min"],
+                            session_plan["interlude_fyp_max"],
+                        )
+                    else:
+                        seed_min = int(niche_cfg.get("seed_videos_min", 2))
+                        seed_max = int(niche_cfg.get("seed_videos_max", niche_cfg.get("seed_videos_per_term", 4)))
+                        seed_count = random.randint(min(seed_min, seed_max), max(seed_min, seed_max))
+                        self._broadcast_status(
+                            f"Random niche search ({searches_completed + 1}/{target_search_blocks}): '{seed_term}'"
+                        )
+                        search_ok = self.trigger_search_seeding(term=seed_term, videos_to_watch=seed_count)
+                        searches_completed += 1
+                        fyp_videos_since_last_search = 0
+                        next_search_target = random.randint(min(cooldown_min, cooldown_max), max(cooldown_min, cooldown_max))
+
+                    if self.stats.state == SessionState.CAPTCHA_HALTED or self._stop_event.is_set():
+                        break
+                    if not search_ok and self.platform == "instagram":
+                        if not self.driver.prepare_session_feed(self):
+                            break
                     continue
 
-                # Step 8: Biometric Gesture to Next Video
-                # Occasional re-watch swipe back with range sampling
-                rewatch_min = float(probs.get("rewatch_swipe_back_min", probs.get("rewatch_swipe_back", 0.02)))
-                rewatch_max = float(probs.get("rewatch_swipe_back_max", probs.get("rewatch_swipe_back", 0.06)))
-                rewatch_prob = random.uniform(min(rewatch_min, rewatch_max), max(rewatch_min, rewatch_max))
-                if random.random() < rewatch_prob:
-                    self._broadcast_status("Rewatching previous video (Swipe back ↩️)")
-                    self.gesture.swipe_previous_video()
-                    time.sleep(random.uniform(3.0, 7.0))
+                # FYP Browsing Step
+                if fyp_ocr_enabled:
+                    keep_going = self._run_ocr_fyp_video(prior_usage)
+                    if not keep_going:
+                        break
+                    fyp_videos_since_last_search += 1
+                else:
+                    # Zero-OCR FYP: periodic safety guard every N videos + fast blind biometric swipes
+                    if fyp_videos_since_guard >= next_fyp_guard:
+                        guard_res = self._run_periodic_guard(context="fyp")
+                        if guard_res == "captcha_halted" or self._stop_event.is_set():
+                            break
+                        fyp_videos_since_guard = 0
+                        next_fyp_guard = random.randint(
+                            min(fyp_guard_min, fyp_guard_max), max(fyp_guard_min, fyp_guard_max)
+                        )
 
-                # Occasional micro-flick with range sampling
-                flick_min = float(probs.get("micro_flick_min", probs.get("micro_flick", 0.01)))
-                flick_max = float(probs.get("micro_flick_max", probs.get("micro_flick", 0.05)))
-                flick_prob = random.uniform(min(flick_min, flick_max), max(flick_min, flick_max))
-                if random.random() < flick_prob:
-                    self.gesture.micro_flick()
-                    time.sleep(random.uniform(0.4, 0.8))
+                    outcome = self._watch_and_engage_video(
+                        source="fyp",
+                        seed_term="",
+                        is_niche=False,
+                        is_ad=False,
+                        matched_kws=[],
+                        dwell_override=None,
+                        prior_usage=prior_usage,
+                        allow_follow=False,
+                        allow_rewatch=True,
+                    )
+                    if outcome.get("daily_limit_reached") or outcome.get("stop") or outcome.get("captcha_halted"):
+                        break
+                    if self._stop_event.is_set():
+                        break
 
-                # Verified Biometric Swipe to Next Video (OCR checked via likes amount)
-                self.swipe_next_video_verified()
-                # Post-swipe natural stabilization pause with range sampling
-                post_swipe_min = float(probs.get("post_swipe_pause_min_sec", 0.8))
-                post_swipe_max = float(probs.get("post_swipe_pause_max_sec", 1.8))
-                time.sleep(random.uniform(min(post_swipe_min, post_swipe_max), max(post_swipe_min, post_swipe_max)))
+                    fyp_videos_since_guard += 1
+                    fyp_videos_since_last_search += 1
+
+                    skip_swipe_after_recovery = False
+                    if self._is_visual_check_enabled("verify_every_video") and hasattr(self.detector, "detect_screen_state_fast"):
+                        try:
+                            pre_swipe_img = self.device_manager.get_screen()
+                            fast_res = self.detector.detect_screen_state_fast(pre_swipe_img)
+                            is_white_suspect = (
+                                pre_swipe_img is not None
+                                and hasattr(self.detector, "looks_like_white_ad_page")
+                                and self.detector.looks_like_white_ad_page(pre_swipe_img)[0]
+                            )
+                            if fast_res is not None:
+                                is_feed_ok = self.driver.is_feed_state(fast_res.state)
+                                if getattr(self.detector, "visual_tracker", None) is not None:
+                                    from ..vision.visual_verifier import ActionVerificationResult
+                                    self.detector.visual_tracker.record_action_check(
+                                        ActionVerificationResult(
+                                            action="pre_swipe_page_check",
+                                            passed=is_feed_ok,
+                                            score=fast_res.confidence,
+                                            latency_ms=fast_res.latency_ms,
+                                            details={"visual_state": fast_res.state, "mode": getattr(self.detector, "_visual_mode", "shadow")},
+                                        )
+                                    )
+                                if is_feed_ok:
+                                    consecutive_off_feed_fast = 0
+                                else:
+                                    consecutive_off_feed_fast += 1
+                                    v_mode = getattr(self.detector, "_visual_mode", "shadow")
+                                    if fast_res.state == "ad_page" or is_white_suspect:
+                                        ocr_st, _ = self.detector.detect_screen_state(pre_swipe_img)
+                                        if ocr_st == "ad_page" or (
+                                            not self.driver.is_feed_state(ocr_st)
+                                            and ocr_st not in ("unknown", "transition")
+                                        ):
+                                            logger.warning(
+                                                f"Pre-swipe detected opened page '{ocr_st}' (visual={fast_res.state}); "
+                                                "closing and returning to feed..."
+                                            )
+                                            self._broadcast_status("Opened ad page detected — closing and returning to feed...")
+                                            self.recover_to_feed()
+                                            consecutive_off_feed_fast = 0
+                                            skip_swipe_after_recovery = True
+                                    elif (
+                                        v_mode == "hybrid"
+                                        and not fast_res.escalate_to_ocr
+                                        and fast_res.confidence >= float((self.config.get("visual_verification") or {}).get("confidence_threshold", 0.75))
+                                    ):
+                                        logger.warning(f"[VisualHybrid] Pre-swipe detected '{fast_res.state}' (conf={fast_res.confidence:.2f}); recovering to feed...")
+                                        self.recover_to_feed()
+                                        consecutive_off_feed_fast = 0
+                                        skip_swipe_after_recovery = True
+                                    else:
+                                        logger.info(f"[VisualShadow] Pre-swipe check saw '{fast_res.state}' (conf={fast_res.confidence:.2f}, {fast_res.latency_ms:.1f}ms)")
+                                        if consecutive_off_feed_fast >= 2:
+                                            logger.info(
+                                                f"[VisualShadow] {consecutive_off_feed_fast} consecutive off-feed frames; "
+                                                "escalating to periodic safety check..."
+                                            )
+                                            guard_res = self._run_periodic_guard(context="fyp")
+                                            consecutive_off_feed_fast = 0
+                                            if guard_res == "recovered":
+                                                skip_swipe_after_recovery = True
+                            elif is_white_suspect:
+                                ocr_st, _ = self.detector.detect_screen_state(pre_swipe_img)
+                                if ocr_st == "ad_page" or (
+                                    not self.driver.is_feed_state(ocr_st)
+                                    and ocr_st not in ("unknown", "transition")
+                                ):
+                                    logger.warning(f"Pre-swipe white-page heuristic detected '{ocr_st}'; recovering...")
+                                    self._broadcast_status("Opened ad page detected — closing and returning to feed...")
+                                    self.recover_to_feed()
+                                    consecutive_off_feed_fast = 0
+                                    skip_swipe_after_recovery = True
+                        except Exception as vv_err:
+                            logger.debug(f"Pre-swipe visual check error: {vv_err}")
+
+                    if not skip_swipe_after_recovery:
+                        self.gesture.swipe_next_video()
+                        post_swipe_min = float(probs.get("post_swipe_pause_min_sec", 0.8))
+                        post_swipe_max = float(probs.get("post_swipe_pause_max_sec", 1.8))
+                        time.sleep(random.uniform(min(post_swipe_min, post_swipe_max), max(post_swipe_min, post_swipe_max)))
+        except Exception as loop_err:
+            loop_exception = loop_err
+            logger.exception(f"Unhandled exception in session loop: {loop_err}")
+            self._report_failure(
+                category="session_exception",
+                summary=f"Unhandled exception in session loop: {type(loop_err).__name__}: {loop_err}",
+                severity="critical",
+                step="main_loop",
+                exception=loop_err,
+                capture_if_missing=True,
+                force=True,
+            )
+            self._broadcast_status(f"Session error: {type(loop_err).__name__}: {loop_err}")
         finally:
             prev_state = self.stats.state
             exit_reason = "Completed"
-            if self._stop_event.is_set():
-                exit_reason = "Stopped by user"
+            if loop_exception is not None:
+                exit_reason = f"Error: {type(loop_exception).__name__}: {loop_exception}"
             elif prev_state == SessionState.CAPTCHA_HALTED:
                 exit_reason = "Halted by Safety Sentinel (CAPTCHA)"
+            elif self._stop_event.is_set():
+                exit_reason = "Stopped by user"
             elif max_duration_sec and elapsed >= max_duration_sec:
                 exit_reason = "Target duration reached"
             elif (prior_usage.get("videos_watched", 0) + self.stats.videos_watched) >= safety_cfg.get("max_daily_videos", 150):
@@ -1485,6 +2439,18 @@ class SessionRunner:
             self._broadcast_status("Session finished. Closing app...")
             self.close_app()
             self._broadcast_status("Session finished.")
+            if hasattr(self.detector, "get_visual_verification_stats"):
+                try:
+                    vv_stats = self.detector.get_visual_verification_stats()
+                    if vv_stats.get("total_checks", 0) > 0:
+                        logger.info(
+                            f"[VisualVerification:{vv_stats.get('mode')}] checks={vv_stats.get('total_checks')}, "
+                            f"agreement={vv_stats.get('agreement_rate_percent')}%, "
+                            f"fast_path_acc={vv_stats.get('fast_path_accuracy_percent')}%, "
+                            f"avg_visual={vv_stats.get('avg_visual_ms')}ms, avg_ocr={vv_stats.get('avg_ocr_ms')}ms"
+                        )
+                except Exception:
+                    pass
             if self.db:
                 try:
                     self.db.finalize_session(
@@ -1500,7 +2466,11 @@ class SessionRunner:
                         niche_matched_count=self.stats.niche_matched_count,
                         state=final_state_str,
                         exit_reason=exit_reason,
+                        search_videos_watched=self.stats.search_videos_watched,
+                        fyp_videos_watched=self.stats.fyp_videos_watched,
+                        search_blocks_completed=self.stats.search_blocks_completed,
+                        warming_stage=self.stats.warming_stage,
                     )
                 except Exception as e:
                     logger.error(f"Error finalizing session in DB: {e}")
-            logger.info("TikTok session loop terminated.")
+            logger.info(f"{self.profile.display_name} session loop terminated.")

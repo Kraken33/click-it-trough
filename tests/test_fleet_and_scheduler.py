@@ -137,6 +137,47 @@ class TestFleetAndScheduler(unittest.TestCase):
         stop_evt.set()
         time.sleep(0.05)
 
+    def test_shadowed_default_hidden_when_real_devices_exist(self):
+        fm = FleetManager(self.base_config, "config/default_config.yaml", self.db)
+        # When only placeholder 'default' exists, it remains visible
+        only_default_ids = [d["device_id"] for d in fm.get_devices_enriched()]
+        self.assertEqual(only_default_ids, ["default"])
+
+        # Once a real physical device is registered, idle 'default' is hidden from enriched list and start_all
+        self.db.upsert_device("UDID-REAL", "Real iPhone", wda_url="http://127.0.0.1:8100", local_port=8100)
+        self.db.create_account("UDID-REAL", handle="main")
+        w_real = fm.ensure_worker("UDID-REAL")
+        w_real.device_manager.client.is_alive = MagicMock(return_value=False)
+
+        enriched_ids = [d["device_id"] for d in fm.get_devices_enriched()]
+        self.assertEqual(enriched_ids, ["UDID-REAL"])
+
+        w_default = fm.get_worker("default")
+        w_default.runner.start = MagicMock(return_value=True)
+        w_real.runner.start = MagicMock(return_value=True)
+        w_real.switcher.switch_to_account = MagicMock(return_value=(True, "ok"))
+
+        results = fm.start_all_devices(duration_minutes=10)
+        self.assertIn("UDID-REAL", results)
+        self.assertNotIn("default", results)
+        w_default.runner.start.assert_not_called()
+
+    def test_switch_account_single_instagram_account_skips_in_app_ocr_switcher(self):
+        self.db.upsert_device("UDID-IG", "IG Phone", wda_url="http://127.0.0.1:8100", local_port=8100)
+        self.db.create_account("UDID-IG", handle="main", platform="tiktok")
+        ig_acct = self.db.create_account("UDID-IG", handle="ig_main", platform="instagram")
+
+        fm = FleetManager(self.base_config, "config/default_config.yaml", self.db)
+        worker = fm.get_worker("UDID-IG")
+        worker.switcher.switch_to_account = MagicMock(return_value=(False, "should not run"))
+        worker.runner.wda.terminate_app = MagicMock(return_value=True)
+
+        ok, msg = fm.switch_account("UDID-IG", ig_acct["account_id"])
+        self.assertTrue(ok, msg)
+        worker.switcher.switch_to_account.assert_not_called()
+        self.assertEqual(self.db.get_device("UDID-IG")["active_account_id"], ig_acct["account_id"])
+        self.assertEqual(worker.runner.platform, "instagram")
+
 
 if __name__ == "__main__":
     unittest.main()

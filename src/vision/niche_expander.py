@@ -83,19 +83,27 @@ class NicheExpander:
         interactions: List[Dict[str, Any]],
         current_seeds: List[str],
         current_keywords: List[str],
+        platform: str = "tiktok",
     ) -> str:
         """
         Builds a comprehensive LLM prompt containing the account's existing
         targeting profile, high-signal OCR video captions, and strict instructions
         for outputting new candidate search seeds and target keywords.
         """
+        from ..platforms.registry import get_platform_profile
+
+        profile = get_platform_profile(platform)
+        platform_label = "Instagram Reels" if profile.platform_id == "instagram" else profile.display_name
+        search_surface = "Instagram Explore / Reels search bar" if profile.platform_id == "instagram" else "TikTok search bar"
+        feed_name = profile.feed_label
+
         curated = self.format_interactions_for_context(interactions)
 
         current_seeds_str = ", ".join(current_seeds) if current_seeds else "None"
         current_kws_str = ", ".join(current_keywords) if current_keywords else "None"
 
         prompt_lines = [
-            "# TikTok Niche Expansion & Tag Generation Brief",
+            f"# {platform_label} Niche Expansion & Tag Generation Brief",
             "",
             "## Current Account Profile & Targeting",
             f"- **Active Target Keywords (OCR detection)**: {current_kws_str}",
@@ -119,9 +127,9 @@ class NicheExpander:
         prompt_lines.extend([
             "## Task Instructions",
             "1. Analyze the themes, product names, creator slang, hashtags, and sub-genres present in the captions above.",
-            "2. Identify high-value keywords and related sub-niches that will help expand and refine this account's TikTok FYP algorithm vectors.",
+            f"2. Identify high-value keywords and related sub-niches that will help expand and refine this account's {platform_label} {feed_name} algorithm vectors.",
             "3. Generate new candidate tags in TWO distinct categories:",
-            "   - **search_seeds**: Broader queries or trending hashtags to enter in the TikTok search bar to discover new niche clusters (e.g. 'escootertuning', 'vescbuild', 'pevracing').",
+            f"   - **search_seeds**: Broader queries or trending hashtags to enter in the {search_surface} to discover new niche clusters (e.g. 'escootertuning', 'vescbuild', 'pevracing').",
             "   - **target_keywords**: Atomic keywords, brands, parts, or hashtags to match against video captions via OCR (e.g. 'minimotors', 'segway', 'bafang', 'hall-sensor').",
             "4. DO NOT suggest terms already in the active list.",
             "5. Return ONLY a valid JSON object matching the schema below.",
@@ -130,7 +138,7 @@ class NicheExpander:
             "```json",
             "{",
             '  "search_seeds": [',
-            '    {"term": "example_seed", "reason": "Why this search primes FYP effectively"}',
+            f'    {{"term": "example_seed", "reason": "Why this search primes {feed_name} effectively"}}',
             "  ],",
             '  "target_keywords": [',
             '    {"keyword": "example_kw", "reason": "Why this OCR tag identifies relevant content"}',
@@ -185,26 +193,30 @@ class NicheExpander:
         current_keywords: List[str],
         api_key: Optional[str] = None,
         model: Optional[str] = None,
+        platform: str = "tiktok",
     ) -> Dict[str, Any]:
         """
         Calls the OpenAI Chat Completions API with the curated dataset prompt
         and returns parsed, deduplicated tag suggestions.
         """
+        from ..platforms.registry import get_platform_profile
+
         key = api_key or self.api_key
         if not key:
             raise ValueError(
                 "OpenAI API key is missing. Please set OPENAI_API_KEY environment variable or provide it in the request."
             )
 
+        profile = get_platform_profile(platform)
         chosen_model = model or self.model
-        prompt = self.build_llm_prompt(interactions, current_seeds, current_keywords)
+        prompt = self.build_llm_prompt(interactions, current_seeds, current_keywords, platform=profile.platform_id)
 
         payload = {
             "model": chosen_model,
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are an expert TikTok algorithm strategist specializing in algorithmic warming and niche content targeting.",
+                    "content": f"You are an expert {profile.display_name} algorithm strategist specializing in algorithmic warming and niche content targeting.",
                 },
                 {"role": "user", "content": prompt},
             ],

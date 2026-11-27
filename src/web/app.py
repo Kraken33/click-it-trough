@@ -21,6 +21,10 @@ from ..bridge.wda_client import WDAClient
 from ..engine.fleet_manager import DeviceWorker, FleetManager, deep_merge
 from ..engine.scheduler import DailyRoutineScheduler
 from ..engine.session_runner import SessionRunner
+from ..engine.warming_strategy import WarmingStrategyResolver
+from ..platforms.base import normalize_platform
+from ..platforms.registry import list_platforms
+from ..safety.failure_reporter import render_markdown_report, safe_delete_report_dir
 from ..storage import AnalyticsEngine, SessionDatabase
 from ..vision.niche_expander import NicheExpander
 
@@ -63,7 +67,7 @@ def create_app(
         with open(abs_config_path, "r", encoding="utf-8") as f:
             config = yaml.safe_load(f)
 
-    app = FastAPI(title="TikTok iOS Automation Suite", version="1.0.0")
+    app = FastAPI(title="Social iOS Automation Suite", version="1.0.0")
 
     app.add_middleware(
         CORSMiddleware,
@@ -116,15 +120,28 @@ def create_app(
             "data": stats_dict,
         })
 
+    def on_runner_failure(report: Dict[str, Any]):
+        did = report.get("device_id", "default")
+        on_fleet_event({
+            "type": "failure_report",
+            "device_id": did,
+            "account_id": report.get("account_id", ""),
+            "data": report,
+        })
+
     if runner is None:
         runner = SessionRunner(
             config=config,
             device_manager=device_manager,
             on_status_update=on_runner_update,
             db=db,
+            on_failure_report=on_runner_failure,
         )
-    elif getattr(runner, "db", None) is None:
-        runner.db = db
+    else:
+        if getattr(runner, "db", None) is None:
+            runner.db = db
+        if getattr(runner, "failure_reporter", None) is not None and getattr(runner.failure_reporter, "on_failure", None) is None:
+            runner.failure_reporter.on_failure = on_runner_failure
 
     fleet_manager = FleetManager(
         base_config=config,
@@ -160,11 +177,27 @@ def create_app(
     # Shared Device Action Helpers (used by both /api/actions/* and /api/devices/{id}/actions/*)
     # ------------------------------------------------------------------
 
-    def _resolve_worker(device_id: Optional[str] = None) -> DeviceWorker:
+    def _resolve_account_stage(account_id: Optional[str] = None) -> Dict[str, Any]:
+        cur_db = getattr(app.state, "db", db)
+        eff_cfg = fleet_manager.get_effective_config(account_id) if account_id else app.state.config
+        completed = 0
+        if cur_db and hasattr(cur_db, "get_completed_session_count"):
+            try:
+                cnt = cur_db.get_completed_session_count(account_id=account_id)
+                if isinstance(cnt, int):
+                    completed = cnt
+            except Exception:
+                completed = 0
+        return WarmingStrategyResolver.resolve(eff_cfg, completed).to_dict()
+
+    def _resolve_worker(device_id: Optional[str] = None, account_id: Optional[str] = None) -> DeviceWorker:
         try:
-            return fleet_manager.get_worker(device_id)
+            worker = fleet_manager.get_worker(device_id)
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
+        if account_id:
+            fleet_manager.sync_worker_for_account(worker.device_id, account_id)
+        return worker
 
     def _sync_worker_wda(worker: DeviceWorker, check_conn: bool = False):
         dm = worker.device_manager
@@ -231,9 +264,13 @@ def create_app(
     def _exec_test_comment(worker: DeviceWorker):
         _sync_worker_wda(worker)
         worker.runner.ensure_app_open()
+        if hasattr(worker.runner, "driver") and hasattr(worker.runner.driver, "prepare_session_feed"):
+            worker.runner.driver.prepare_session_feed(worker.runner)
         opened = worker.runner.open_comments_verified()
-        time.sleep(1.5)
-        closed = worker.runner.close_comments_verified()
+        closed = False
+        if opened:
+            time.sleep(1.5)
+            closed = worker.runner.close_comments_verified()
         return {
             "status": "ok" if (opened and closed) else "failed",
             "opened": opened,
@@ -251,6 +288,16 @@ def create_app(
             return worker.runner.test_author_profile(auto_return=auto_return)
         except Exception as e:
             logger.exception("Error in action_test_author_profile:")
+            if hasattr(worker.runner, "_report_failure"):
+                worker.runner._report_failure(
+                    category="manual_action_failed",
+                    summary=f"test_author_profile failed: {e}",
+                    severity="error",
+                    component="web_api",
+                    step="test_author_profile",
+                    exception=e,
+                    capture_if_missing=True,
+                )
             return {"status": "failed", "message": str(e), "traceback": traceback.format_exc()}
 
     def _exec_test_author_follow(worker: DeviceWorker):
@@ -259,6 +306,16 @@ def create_app(
             return worker.runner.test_author_follow()
         except Exception as e:
             logger.exception("Error in action_test_author_follow:")
+            if hasattr(worker.runner, "_report_failure"):
+                worker.runner._report_failure(
+                    category="manual_action_failed",
+                    summary=f"test_author_follow failed: {e}",
+                    severity="error",
+                    component="web_api",
+                    step="test_author_follow",
+                    exception=e,
+                    capture_if_missing=True,
+                )
             return {"status": "failed", "followed": False, "message": str(e), "traceback": traceback.format_exc()}
 
     def _exec_open_app(worker: DeviceWorker):
@@ -327,6 +384,10 @@ def create_app(
     # Fleet, Device & Account Management Endpoints
     # ------------------------------------------------------------------
 
+    @app.get("/api/platforms")
+    def get_platforms():
+        return {"platforms": list_platforms()}
+
     @app.get("/api/devices")
     def list_devices():
         cur_db = getattr(app.state, "db", db)
@@ -360,6 +421,8 @@ def create_app(
         if not db.get_accounts(did):
             db.create_account(device_id=did, handle="main", display_name="Main Account")
         worker = fleet_manager.ensure_worker(did)
+        if did != "default" and "default" in fleet_manager.workers:
+            fleet_manager.workers["default"].scheduler.stop()
         worker.scheduler.start()
         return {"status": "ok", "device": saved}
 
@@ -421,6 +484,7 @@ def create_app(
         accounts = db.get_accounts(device_id)
         for acct in accounts:
             acct["today_usage"] = db.get_today_usage(account_id=acct["account_id"])
+            acct["warming_stage"] = _resolve_account_stage(acct["account_id"])
         return {"accounts": accounts}
 
     @app.post("/api/devices/{device_id}/accounts")
@@ -431,12 +495,15 @@ def create_app(
         if not handle:
             raise HTTPException(status_code=400, detail="handle is required")
 
+        platform = normalize_platform(payload.get("platform") or "tiktok")
         overrides = payload.get("config_overrides")
         clone_from_id = payload.get("clone_from_account_id")
         if clone_from_id and overrides is None:
             src_acct = db.get_account(str(clone_from_id))
             if src_acct:
                 overrides = src_acct.get("config_overrides", {})
+                if not payload.get("platform"):
+                    platform = normalize_platform(src_acct.get("platform"))
 
         acct = db.create_account(
             device_id=device_id,
@@ -444,6 +511,7 @@ def create_app(
             display_name=str(payload.get("display_name") or ""),
             config_overrides=overrides if isinstance(overrides, dict) else {},
             enabled=bool(payload.get("enabled", True)),
+            platform=platform,
         )
         worker = fleet_manager.ensure_worker(device_id)
         worker.scheduler.invalidate_plan()
@@ -455,6 +523,7 @@ def create_app(
             account_id,
             handle=payload.get("handle"),
             display_name=payload.get("display_name"),
+            platform=payload.get("platform"),
             config_overrides=payload.get("config_overrides"),
             enabled=payload.get("enabled"),
             sort_order=payload.get("sort_order"),
@@ -485,6 +554,7 @@ def create_app(
             "account": acct,
             "config": eff,
             "overrides": acct.get("config_overrides", {}),
+            "warming_stage": _resolve_account_stage(account_id),
         }
 
     @app.post("/api/accounts/{account_id}/config")
@@ -506,7 +576,13 @@ def create_app(
         if worker.runner.account_id == account_id:
             worker.runner.update_config(eff)
         worker.scheduler.invalidate_plan()
-        return {"status": "ok", "account": updated, "config": eff, "overrides": new_overrides}
+        return {
+            "status": "ok",
+            "account": updated,
+            "config": eff,
+            "overrides": new_overrides,
+            "warming_stage": _resolve_account_stage(account_id),
+        }
 
     @app.post("/api/devices/{device_id}/switch-account")
     def switch_device_account(
@@ -582,11 +658,15 @@ def create_app(
     @app.post("/api/config")
     def update_config(payload: Dict[str, Any]):
         deep_update(app.state.config, payload)
+        if fleet_manager.base_config is not app.state.config:
+            deep_update(fleet_manager.base_config, payload)
         runner.update_config(app.state.config)
         scheduler.config = app.state.config.get("scheduler", {})
         scheduler.enabled = scheduler.config.get("enabled", True)
 
         for w in fleet_manager.workers.values():
+            eff = fleet_manager.get_effective_config(w.runner.account_id or None)
+            w.runner.update_config(eff)
             w.scheduler.invalidate_plan()
 
         try:
@@ -629,45 +709,45 @@ def create_app(
         return {"status": "skipping"}
 
     @app.post("/api/actions/test-swipe")
-    def action_test_swipe(device_id: Optional[str] = None):
-        return _exec_test_swipe(_resolve_worker(device_id))
+    def action_test_swipe(device_id: Optional[str] = None, account_id: Optional[str] = None):
+        return _exec_test_swipe(_resolve_worker(device_id, account_id))
 
     @app.post("/api/actions/test-like")
-    def action_test_like(device_id: Optional[str] = None):
-        return _exec_test_like(_resolve_worker(device_id))
+    def action_test_like(device_id: Optional[str] = None, account_id: Optional[str] = None):
+        return _exec_test_like(_resolve_worker(device_id, account_id))
 
     @app.post("/api/actions/test-comment")
-    def action_test_comment(device_id: Optional[str] = None):
-        return _exec_test_comment(_resolve_worker(device_id))
+    def action_test_comment(device_id: Optional[str] = None, account_id: Optional[str] = None):
+        return _exec_test_comment(_resolve_worker(device_id, account_id))
 
     @app.api_route("/api/actions/test-author-profile", methods=["GET", "POST"])
-    def action_test_author_profile(auto_return: bool = True, device_id: Optional[str] = None):
-        return _exec_test_author_profile(_resolve_worker(device_id), auto_return=auto_return)
+    def action_test_author_profile(auto_return: bool = True, device_id: Optional[str] = None, account_id: Optional[str] = None):
+        return _exec_test_author_profile(_resolve_worker(device_id, account_id), auto_return=auto_return)
 
     @app.api_route("/api/actions/test-author-follow", methods=["GET", "POST"])
-    def action_test_author_follow(device_id: Optional[str] = None):
-        return _exec_test_author_follow(_resolve_worker(device_id))
+    def action_test_author_follow(device_id: Optional[str] = None, account_id: Optional[str] = None):
+        return _exec_test_author_follow(_resolve_worker(device_id, account_id))
 
     @app.api_route("/api/actions/open-app", methods=["GET", "POST"])
-    def action_open_app(device_id: Optional[str] = None):
-        return _exec_open_app(_resolve_worker(device_id))
+    def action_open_app(device_id: Optional[str] = None, account_id: Optional[str] = None):
+        return _exec_open_app(_resolve_worker(device_id, account_id))
 
     @app.api_route("/api/actions/close-app", methods=["GET", "POST"])
-    def action_close_app(device_id: Optional[str] = None):
-        _resolve_worker(device_id).runner.close_app()
+    def action_close_app(device_id: Optional[str] = None, account_id: Optional[str] = None):
+        _resolve_worker(device_id, account_id).runner.close_app()
         return {"status": "ok"}
 
     @app.post("/api/actions/recover-feed")
-    def action_recover_feed(device_id: Optional[str] = None):
-        return _exec_recover_feed(_resolve_worker(device_id))
+    def action_recover_feed(device_id: Optional[str] = None, account_id: Optional[str] = None):
+        return _exec_recover_feed(_resolve_worker(device_id, account_id))
 
     @app.post("/api/actions/trigger-search")
-    def action_trigger_search(term: Optional[str] = None, videos_to_watch: Optional[int] = None, device_id: Optional[str] = None):
-        return _exec_trigger_search(_resolve_worker(device_id), term=term, videos_to_watch=videos_to_watch)
+    def action_trigger_search(term: Optional[str] = None, videos_to_watch: Optional[int] = None, device_id: Optional[str] = None, account_id: Optional[str] = None):
+        return _exec_trigger_search(_resolve_worker(device_id, account_id), term=term, videos_to_watch=videos_to_watch)
 
     @app.api_route("/api/actions/test-tags", methods=["GET", "POST"])
-    def action_test_tags(device_id: Optional[str] = None):
-        return _exec_test_tags(_resolve_worker(device_id))
+    def action_test_tags(device_id: Optional[str] = None, account_id: Optional[str] = None):
+        return _exec_test_tags(_resolve_worker(device_id, account_id))
 
     @app.get("/api/screen")
     def get_screen_raw(device_id: Optional[str] = None):
@@ -703,45 +783,45 @@ def create_app(
         return {"status": "skipping"}
 
     @app.post("/api/devices/{device_id}/actions/test-swipe")
-    def device_action_test_swipe(device_id: str):
-        return _exec_test_swipe(_resolve_worker(device_id))
+    def device_action_test_swipe(device_id: str, account_id: Optional[str] = None):
+        return _exec_test_swipe(_resolve_worker(device_id, account_id))
 
     @app.post("/api/devices/{device_id}/actions/test-like")
-    def device_action_test_like(device_id: str):
-        return _exec_test_like(_resolve_worker(device_id))
+    def device_action_test_like(device_id: str, account_id: Optional[str] = None):
+        return _exec_test_like(_resolve_worker(device_id, account_id))
 
     @app.post("/api/devices/{device_id}/actions/test-comment")
-    def device_action_test_comment(device_id: str):
-        return _exec_test_comment(_resolve_worker(device_id))
+    def device_action_test_comment(device_id: str, account_id: Optional[str] = None):
+        return _exec_test_comment(_resolve_worker(device_id, account_id))
 
     @app.api_route("/api/devices/{device_id}/actions/test-author-profile", methods=["GET", "POST"])
-    def device_action_test_author_profile(device_id: str, auto_return: bool = True):
-        return _exec_test_author_profile(_resolve_worker(device_id), auto_return=auto_return)
+    def device_action_test_author_profile(device_id: str, auto_return: bool = True, account_id: Optional[str] = None):
+        return _exec_test_author_profile(_resolve_worker(device_id, account_id), auto_return=auto_return)
 
     @app.api_route("/api/devices/{device_id}/actions/test-author-follow", methods=["GET", "POST"])
-    def device_action_test_author_follow(device_id: str):
-        return _exec_test_author_follow(_resolve_worker(device_id))
+    def device_action_test_author_follow(device_id: str, account_id: Optional[str] = None):
+        return _exec_test_author_follow(_resolve_worker(device_id, account_id))
 
     @app.api_route("/api/devices/{device_id}/actions/open-app", methods=["GET", "POST"])
-    def device_action_open_app(device_id: str):
-        return _exec_open_app(_resolve_worker(device_id))
+    def device_action_open_app(device_id: str, account_id: Optional[str] = None):
+        return _exec_open_app(_resolve_worker(device_id, account_id))
 
     @app.api_route("/api/devices/{device_id}/actions/close-app", methods=["GET", "POST"])
-    def device_action_close_app(device_id: str):
-        _resolve_worker(device_id).runner.close_app()
+    def device_action_close_app(device_id: str, account_id: Optional[str] = None):
+        _resolve_worker(device_id, account_id).runner.close_app()
         return {"status": "ok"}
 
     @app.post("/api/devices/{device_id}/actions/recover-feed")
-    def device_action_recover_feed(device_id: str):
-        return _exec_recover_feed(_resolve_worker(device_id))
+    def device_action_recover_feed(device_id: str, account_id: Optional[str] = None):
+        return _exec_recover_feed(_resolve_worker(device_id, account_id))
 
     @app.post("/api/devices/{device_id}/actions/trigger-search")
-    def device_action_trigger_search(device_id: str, term: Optional[str] = None, videos_to_watch: Optional[int] = None):
-        return _exec_trigger_search(_resolve_worker(device_id), term=term, videos_to_watch=videos_to_watch)
+    def device_action_trigger_search(device_id: str, term: Optional[str] = None, videos_to_watch: Optional[int] = None, account_id: Optional[str] = None):
+        return _exec_trigger_search(_resolve_worker(device_id, account_id), term=term, videos_to_watch=videos_to_watch)
 
     @app.api_route("/api/devices/{device_id}/actions/test-tags", methods=["GET", "POST"])
-    def device_action_test_tags(device_id: str):
-        return _exec_test_tags(_resolve_worker(device_id))
+    def device_action_test_tags(device_id: str, account_id: Optional[str] = None):
+        return _exec_test_tags(_resolve_worker(device_id, account_id))
 
     @app.get("/api/devices/{device_id}/screen")
     def device_screen_raw(device_id: str):
@@ -757,9 +837,18 @@ def create_app(
         offset: int = 0,
         device_id: Optional[str] = None,
         account_id: Optional[str] = None,
+        platform: Optional[str] = None,
     ):
         cur_db = getattr(app.state, "db", db)
-        return {"sessions": cur_db.get_sessions(limit=limit, offset=offset, device_id=device_id, account_id=account_id)}
+        return {
+            "sessions": cur_db.get_sessions(
+                limit=limit,
+                offset=offset,
+                device_id=device_id,
+                account_id=account_id,
+                platform=platform,
+            )
+        }
 
     @app.get("/api/sessions/{session_id}")
     def get_session_detail(session_id: str):
@@ -786,26 +875,49 @@ def create_app(
         return {"status": "ok", "message": "All sessions cleared"}
 
     @app.get("/api/analytics/summary")
-    def get_analytics_summary(device_id: Optional[str] = None, account_id: Optional[str] = None):
+    def get_analytics_summary(
+        device_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        platform: Optional[str] = None,
+    ):
         cur_analytics = getattr(app.state, "analytics", analytics)
-        return cur_analytics.get_summary_metrics(device_id=device_id, account_id=account_id)
+        summary = cur_analytics.get_summary_metrics(
+            device_id=device_id, account_id=account_id, platform=platform
+        )
+        if isinstance(summary, dict) and "warming_stage" not in summary:
+            summary["warming_stage"] = _resolve_account_stage(account_id)
+        return summary
 
     @app.get("/api/analytics/trends")
-    def get_analytics_trends(limit: int = 20, device_id: Optional[str] = None, account_id: Optional[str] = None):
+    def get_analytics_trends(
+        limit: int = 20,
+        device_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        platform: Optional[str] = None,
+    ):
         cur_analytics = getattr(app.state, "analytics", analytics)
-        return cur_analytics.get_trends(limit=limit, device_id=device_id, account_id=account_id)
+        return cur_analytics.get_trends(
+            limit=limit, device_id=device_id, account_id=account_id, platform=platform
+        )
 
     @app.get("/api/niche/curated-ocr-prompt")
     def get_curated_ocr_prompt(
         scope: str = "last_5",
         device_id: Optional[str] = None,
         account_id: Optional[str] = None,
+        platform: Optional[str] = None,
     ):
         cur_db = getattr(app.state, "db", db)
+        acct_platform = platform
+        if account_id and not acct_platform:
+            acct = cur_db.get_account(account_id)
+            if acct:
+                acct_platform = acct.get("platform")
         interactions = cur_db.get_curated_ocr_interactions(
             session_limit=_scope_limit(scope),
             device_id=device_id,
             account_id=account_id,
+            platform=acct_platform,
         )
         eff_cfg = fleet_manager.get_effective_config(account_id) if account_id else app.state.config
         niche_cfg = eff_cfg.get("niche", {})
@@ -813,7 +925,9 @@ def create_app(
         active_keywords = niche_cfg.get("target_keywords", [])
 
         expander = NicheExpander()
-        prompt = expander.build_llm_prompt(interactions, active_seeds, active_keywords)
+        prompt = expander.build_llm_prompt(
+            interactions, active_seeds, active_keywords, platform=normalize_platform(acct_platform)
+        )
         curated_sample = expander.format_interactions_for_context(interactions)
 
         return {
@@ -831,6 +945,11 @@ def create_app(
         scope = payload.get("scope", "last_5")
         device_id = payload.get("device_id")
         account_id = payload.get("account_id")
+        acct_platform = payload.get("platform")
+        if account_id and not acct_platform:
+            acct = cur_db.get_account(str(account_id))
+            if acct:
+                acct_platform = acct.get("platform")
         api_key = payload.get("api_key") or os.environ.get("OPENAI_API_KEY")
         model = payload.get("model", "gpt-4o-mini")
 
@@ -838,6 +957,7 @@ def create_app(
             session_limit=_scope_limit(scope),
             device_id=device_id,
             account_id=account_id,
+            platform=acct_platform,
         )
         eff_cfg = fleet_manager.get_effective_config(account_id) if account_id else app.state.config
         niche_cfg = eff_cfg.get("niche", {})
@@ -852,6 +972,7 @@ def create_app(
                 current_keywords=active_keywords,
                 api_key=api_key,
                 model=model,
+                platform=normalize_platform(acct_platform),
             )
             return {"success": True, "suggestions": suggestions}
         except Exception as e:
@@ -938,15 +1059,19 @@ def create_app(
         format: str = "json",
         device_id: Optional[str] = None,
         account_id: Optional[str] = None,
+        platform: Optional[str] = None,
     ):
         cur_db = getattr(app.state, "db", db)
-        sessions = cur_db.get_sessions(limit=1000, device_id=device_id, account_id=account_id)
+        sessions = cur_db.get_sessions(
+            limit=1000, device_id=device_id, account_id=account_id, platform=platform
+        )
+        file_prefix = f"{normalize_platform(platform)}_sessions" if (platform and platform.lower() != "all") else "social_sessions"
         if format.lower() == "csv":
             output = io.StringIO()
             writer = csv.writer(output)
             writer.writerow([
-                "Session ID", "Device ID", "Account ID", "Start Time", "End Time", "Duration (s)", "State",
-                "Videos Watched", "Likes", "Favorites", "Comments", "Follows",
+                "Session ID", "Device ID", "Account ID", "Platform", "Warming Stage", "Start Time", "End Time", "Duration (s)", "State",
+                "Videos Watched", "Search Videos", "FYP Videos", "Likes", "Favorites", "Comments", "Follows",
                 "Ads Skipped", "Niche Matches", "Niche Match Rate", "Exit Reason"
             ])
             for s in sessions:
@@ -954,11 +1079,15 @@ def create_app(
                     s.get("session_id"),
                     s.get("device_id", "default"),
                     s.get("account_id", "default"),
+                    s.get("platform", "tiktok"),
+                    s.get("warming_stage", ""),
                     s.get("start_time"),
                     s.get("end_time"),
                     s.get("duration_seconds"),
                     s.get("state"),
                     s.get("videos_watched"),
+                    s.get("search_videos_watched", 0),
+                    s.get("fyp_videos_watched", 0),
                     s.get("likes_count"),
                     s.get("favorites_count"),
                     s.get("comments_viewed"),
@@ -971,7 +1100,7 @@ def create_app(
             return Response(
                 content=output.getvalue(),
                 media_type="text/csv",
-                headers={"Content-Disposition": f"attachment; filename=tiktok_sessions_{int(time.time())}.csv"},
+                headers={"Content-Disposition": f"attachment; filename={file_prefix}_{int(time.time())}.csv"},
             )
         else:
             detailed_sessions = []
@@ -982,8 +1111,199 @@ def create_app(
             return Response(
                 content=json.dumps(detailed_sessions, indent=2),
                 media_type="application/json",
-                headers={"Content-Disposition": f"attachment; filename=tiktok_sessions_{int(time.time())}.json"},
+                headers={"Content-Disposition": f"attachment; filename={file_prefix}_{int(time.time())}.json"},
             )
+
+    # ------------------------------------------------------------------
+    # Failure Screenshots & Diagnostic Reports
+    # ------------------------------------------------------------------
+
+    def _get_failures_dir() -> str:
+        fr_cfg = app.state.config.get("failure_reporting", {}) or {}
+        return str(fr_cfg.get("reports_dir") or "logs/failures")
+
+    @app.get("/api/failures")
+    def list_failures(
+        limit: int = 50,
+        offset: int = 0,
+        device_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        platform: Optional[str] = None,
+        category: Optional[str] = None,
+        severity: Optional[str] = None,
+        resolved: Optional[bool] = None,
+        session_id: Optional[str] = None,
+    ):
+        cur_db = getattr(app.state, "db", db)
+        items = cur_db.get_failure_reports(
+            limit=limit,
+            offset=offset,
+            device_id=device_id,
+            account_id=account_id,
+            platform=platform,
+            category=category,
+            severity=severity,
+            resolved=resolved,
+            session_id=session_id,
+        )
+        summary = cur_db.get_failure_summary(
+            device_id=device_id,
+            account_id=account_id,
+            platform=platform,
+        )
+        return {"failures": items, "summary": summary}
+
+    @app.get("/api/failures/summary")
+    def get_failures_summary(
+        device_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        platform: Optional[str] = None,
+    ):
+        cur_db = getattr(app.state, "db", db)
+        return cur_db.get_failure_summary(
+            device_id=device_id,
+            account_id=account_id,
+            platform=platform,
+        )
+
+    @app.get("/api/failures/{failure_id}")
+    def get_failure_detail(failure_id: str):
+        cur_db = getattr(app.state, "db", db)
+        detail = cur_db.get_failure_report_by_id(failure_id)
+        if not detail:
+            raise HTTPException(status_code=404, detail="Failure report not found")
+        md_path = detail.get("report_md_path") or ""
+        if md_path and os.path.isfile(md_path):
+            try:
+                with open(md_path, "r", encoding="utf-8") as f:
+                    detail["markdown_report"] = f.read()
+            except Exception:
+                detail["markdown_report"] = render_markdown_report(detail)
+        else:
+            detail["markdown_report"] = render_markdown_report(detail)
+        return detail
+
+    @app.get("/api/failures/{failure_id}/screenshot")
+    def get_failure_screenshot(failure_id: str, annotated: bool = True):
+        cur_db = getattr(app.state, "db", db)
+        detail = cur_db.get_failure_report_by_id(failure_id)
+        if not detail:
+            raise HTTPException(status_code=404, detail="Failure report not found")
+
+        ann_path = detail.get("annotated_screenshot_path") or ""
+        raw_path = detail.get("screenshot_path") or ""
+        chosen = ann_path if (annotated and ann_path and os.path.isfile(ann_path)) else raw_path
+        if not chosen or not os.path.isfile(chosen):
+            raise HTTPException(status_code=404, detail="Failure screenshot not available")
+
+        base_real = os.path.realpath(_get_failures_dir())
+        chosen_real = os.path.realpath(chosen)
+        if not chosen_real.startswith(base_real + os.sep):
+            raise HTTPException(status_code=403, detail="Invalid screenshot path")
+
+        with open(chosen_real, "rb") as f:
+            return Response(content=f.read(), media_type="image/png")
+
+    @app.get("/api/failures/{failure_id}/download")
+    def download_failure_report(failure_id: str, format: str = "md"):
+        cur_db = getattr(app.state, "db", db)
+        detail = cur_db.get_failure_report_by_id(failure_id)
+        if not detail:
+            raise HTTPException(status_code=404, detail="Failure report not found")
+
+        fmt = (format or "md").lower()
+        if fmt == "json":
+            json_path = detail.get("report_json_path") or ""
+            if json_path and os.path.isfile(json_path):
+                with open(json_path, "r", encoding="utf-8") as f:
+                    content = f.read()
+            else:
+                content = json.dumps(detail, indent=2, default=str, ensure_ascii=False)
+            return Response(
+                content=content,
+                media_type="application/json",
+                headers={"Content-Disposition": f"attachment; filename={failure_id}.json"},
+            )
+
+        md_path = detail.get("report_md_path") or ""
+        if md_path and os.path.isfile(md_path):
+            with open(md_path, "r", encoding="utf-8") as f:
+                content = f.read()
+        else:
+            content = render_markdown_report(detail)
+        return Response(
+            content=content,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f"attachment; filename={failure_id}.md"},
+        )
+
+    @app.patch("/api/failures/{failure_id}")
+    @app.post("/api/failures/{failure_id}/resolve")
+    def update_failure_status(failure_id: str, payload: Dict[str, Any] = Body(default_factory=dict)):
+        cur_db = getattr(app.state, "db", db)
+        resolved = bool(payload.get("resolved", True))
+        note = payload.get("resolution_note")
+        updated = cur_db.update_failure_resolution(
+            failure_id,
+            resolved=resolved,
+            resolution_note=str(note) if note is not None else None,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Failure report not found")
+        return {"status": "ok", "failure": updated}
+
+    @app.delete("/api/failures/{failure_id}")
+    def delete_failure(failure_id: str):
+        cur_db = getattr(app.state, "db", db)
+        deleted = cur_db.delete_failure_report(failure_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Failure report not found")
+        safe_delete_report_dir(deleted, _get_failures_dir())
+        return {"status": "ok", "deleted": failure_id}
+
+    @app.delete("/api/failures")
+    def clear_failures(resolved_only: bool = False):
+        cur_db = getattr(app.state, "db", db)
+        deleted_rows = cur_db.clear_failure_reports(resolved_only=resolved_only)
+        base_dir = _get_failures_dir()
+        for row in deleted_rows:
+            safe_delete_report_dir(row, base_dir)
+        return {"status": "ok", "deleted_count": len(deleted_rows)}
+
+    @app.get("/api/visual-stats")
+    def get_visual_stats(device_id: Optional[str] = None):
+        worker = fleet_manager.get_worker(device_id)
+        detector = getattr(worker.runner, "detector", None)
+        if detector is not None and hasattr(detector, "get_visual_verification_stats"):
+            stats = detector.get_visual_verification_stats()
+            stats.setdefault("device_id", worker.device_id)
+            return stats
+        return {
+            "enabled": False,
+            "mode": "ocr_only",
+            "platform": getattr(worker.runner, "platform", "tiktok"),
+            "device_id": worker.device_id,
+            "total_checks": 0,
+        }
+
+    @app.get("/api/devices/{device_id}/visual-stats")
+    def get_device_visual_stats(device_id: str):
+        try:
+            worker = fleet_manager.get_worker(device_id)
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        detector = getattr(worker.runner, "detector", None)
+        if detector is not None and hasattr(detector, "get_visual_verification_stats"):
+            stats = detector.get_visual_verification_stats()
+            stats.setdefault("device_id", worker.device_id)
+            return stats
+        return {
+            "enabled": False,
+            "mode": "ocr_only",
+            "platform": getattr(worker.runner, "platform", "tiktok"),
+            "device_id": worker.device_id,
+            "total_checks": 0,
+        }
 
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket):

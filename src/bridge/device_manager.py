@@ -145,6 +145,8 @@ class DeviceManager:
                 return self._last_screenshot
             try:
                 img = self.client.screenshot()
+                if img is not None:
+                    img.load()
                 self._last_screenshot = img
                 self._last_screenshot_ts = time.time()
                 return img
@@ -156,6 +158,8 @@ class DeviceManager:
                         self.wda_url = tunnel_url
                         self.client = WDAClient(base_url=tunnel_url)
                         img = self.client.screenshot()
+                        if img is not None:
+                            img.load()
                         self._last_screenshot = img
                         self._last_screenshot_ts = time.time()
                         return img

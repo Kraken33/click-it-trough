@@ -11,7 +11,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-app = typer.Typer(help="TikTok iOS Automation Suite - MacBook Controller")
+app = typer.Typer(help="Social iOS Automation Suite (TikTok & Instagram) - MacBook Controller")
 console = Console()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -135,7 +135,8 @@ def serve(
 
 @app.command()
 def test_touch(
-    config_file: str = typer.Option("config/default_config.yaml", help="Path to config file")
+    config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
+    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok or instagram)"),
 ):
     """
     Tests biometric Bézier curve gestures and double-tap like on the connected iPhone.
@@ -154,8 +155,8 @@ def test_touch(
         raise typer.Exit(1)
 
     w, h = client.get_window_size()
-    console.print(f"Screen size: {w}x{h} pt")
-    engine = BiometricGestureEngine(client=client, screen_width=w, screen_height=h)
+    console.print(f"Screen size: {w}x{h} pt (platform={platform})")
+    engine = BiometricGestureEngine(client=client, screen_width=w, screen_height=h, platform=platform)
 
     console.print("Executing biometric upward swipe (Bézier arc)...")
     engine.swipe_next_video()
@@ -171,17 +172,21 @@ def warm(
     duration: int = typer.Option(15, help="Session duration in minutes"),
     config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
     device: Optional[str] = typer.Option(None, "--device", "-d", help="Target device UDID"),
-    account: Optional[str] = typer.Option(None, "--account", "-a", help="Target TikTok @handle on device"),
+    account: Optional[str] = typer.Option(None, "--account", "-a", help="Target @handle on device"),
+    platform: Optional[str] = typer.Option(None, "--platform", "-p", help="Target platform (tiktok or instagram)"),
 ):
     """
-    Runs a headless TikTok warming session directly from the terminal.
+    Runs a headless TikTok or Instagram warming session directly from the terminal.
     """
     with open(config_file, "r") as f:
         cfg = yaml.safe_load(f)
 
     from src.bridge.device_manager import DeviceManager
     from src.engine.account_switcher import AccountSwitcher
+    from src.engine.fleet_manager import deep_merge
     from src.engine.session_runner import SessionRunner
+    from src.platforms.base import normalize_platform
+    from src.platforms.registry import get_driver
     from src.storage.session_db import SessionDatabase
 
     db = SessionDatabase()
@@ -195,13 +200,31 @@ def warm(
     mgr = DeviceManager(wda_url=wda_url, udid=device)
     account_id = "default"
     account_handle = (account or "").strip().lstrip("@")
+    resolved_platform = normalize_platform(platform) if platform else "tiktok"
+    acct_overrides = {}
     if account_handle:
         for acct in db.get_accounts(device_id):
             if acct.get("handle", "").lower() == account_handle.lower():
                 account_id = acct["account_id"]
-                from src.engine.fleet_manager import deep_merge
-                cfg = deep_merge(cfg, acct.get("config_overrides") or {})
+                if not platform:
+                    resolved_platform = normalize_platform(acct.get("platform"))
+                acct_overrides = acct.get("config_overrides") or {}
                 break
+
+    driver = get_driver(resolved_platform)
+    if driver.profile.default_config_overrides:
+        cfg = deep_merge(cfg, driver.profile.default_config_overrides)
+    plat_yaml = (cfg.get("platforms") or {}).get(resolved_platform)
+    if isinstance(plat_yaml, dict):
+        for section in ("safety", "probabilities", "follow", "warming", "dwell_time", "niche", "scheduler"):
+            if isinstance(plat_yaml.get(section), dict):
+                cfg = deep_merge(cfg, {section: plat_yaml[section]})
+    if acct_overrides:
+        cfg = deep_merge(cfg, acct_overrides)
+    cfg.setdefault("device", {})
+    cfg["device"]["platform"] = resolved_platform
+    if resolved_platform == "instagram" and cfg["device"].get("bundle_id") in (None, "", "com.zhiliaoapp.musically"):
+        cfg["device"]["bundle_id"] = driver.profile.bundle_id
 
     runner = SessionRunner(
         config=cfg,
@@ -210,10 +233,11 @@ def warm(
         device_id=device_id,
         account_id=account_id,
         account_handle=account_handle,
+        platform=resolved_platform,
     )
 
     if account_handle:
-        console.print(f"[cyan]Switching TikTok account to @{account_handle}...[/cyan]")
+        console.print(f"[cyan]Switching {driver.profile.display_name} account to @{account_handle}...[/cyan]")
         switcher = AccountSwitcher(
             device_manager=mgr,
             gesture=runner.gesture,
@@ -221,6 +245,7 @@ def warm(
             detector=runner.detector,
             ensure_app_open_fn=runner.ensure_app_open,
             recover_to_feed_fn=runner.recover_to_feed,
+            platform=resolved_platform,
         )
         ok, msg = switcher.switch_to_account(account_handle)
         if not ok:
@@ -228,7 +253,10 @@ def warm(
             raise typer.Exit(1)
         console.print(f"[green]✅ {msg}[/green]")
 
-    console.print(f"[bold green]Starting {duration}-minute headless warming session ({device_id})...[/bold green]")
+    console.print(
+        f"[bold green]Starting {duration}-minute headless {driver.profile.display_name} "
+        f"warming session ({device_id})...[/bold green]"
+    )
     runner.start(duration_minutes=duration, account_id=account_id, account_handle=account_handle)
 
     try:
@@ -251,20 +279,23 @@ def warm(
 @app.command()
 def test_screen(
     config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
-    recover: bool = typer.Option(False, "--recover", "-r", help="Automatically attempt recovery to FYP if not on feed"),
+    recover: bool = typer.Option(False, "--recover", "-r", help="Automatically attempt recovery to feed"),
+    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok or instagram)"),
 ):
     """
     Analyzes the current iPhone screen: detects interface type (feed, likes list, comments,
-    shop, sound, camera, live, profile, search, wrong tab, popup, homescreen) and tests recovery.
+    more_sheet, shop, sound, camera, live, profile, search, wrong tab, popup, homescreen) and tests recovery.
     """
     with open(config_file, "r") as f:
         cfg = yaml.safe_load(f)
 
     from src.bridge.device_manager import DeviceManager
-    from src.vision.detector import ScreenDetector
+    from src.platforms.base import normalize_platform
+    from src.vision.detector import create_screen_detector
     from src.vision.ocr import VisionOCR
 
-    console.print(Panel.fit("[bold cyan]Screen Interface Analysis & Diagnostics[/bold cyan]"))
+    target_platform = normalize_platform(platform)
+    console.print(Panel.fit(f"[bold cyan]Screen Interface Analysis & Diagnostics ({target_platform})[/bold cyan]"))
     mgr = DeviceManager(wda_url=cfg.get("device", {}).get("wda_url", "http://localhost:8100"))
     screen = mgr.get_screen()
     if not screen:
@@ -272,7 +303,7 @@ def test_screen(
         raise typer.Exit(1)
 
     ocr = VisionOCR()
-    detector = ScreenDetector(ocr)
+    detector = create_screen_detector(target_platform, ocr)
 
     state, markers = detector.detect_screen_state(screen)
     metrics = detector.extract_sidebar_metrics(screen)
@@ -281,22 +312,23 @@ def test_screen(
     table.add_column("Property", style="cyan")
     table.add_column("Value", style="bold")
 
+    table.add_row("Platform", target_platform)
     table.add_row("Detected State", f"[bold green]{state}[/bold green]" if state == "feed" else f"[bold yellow]{state}[/bold yellow]")
     table.add_row("Matched Markers", ", ".join(markers) if markers else "[dim]None[/dim]")
     table.add_row("Sidebar Metrics", str(metrics) if metrics else "[dim]None detected[/dim]")
     console.print(table)
 
     if state == "feed":
-        console.print("[bold green]✅ Screen is already on clean FYP video feed.[/bold green]")
+        console.print("[bold green]✅ Screen is already on clean feed.[/bold green]")
         return
 
     if recover:
-        console.print(f"[yellow]Executing return-to-FYP recovery from state '{state}'...[/yellow]")
+        console.print(f"[yellow]Executing return-to-feed recovery from state '{state}'...[/yellow]")
         from src.engine.session_runner import SessionRunner
-        runner = SessionRunner(config=cfg, device_manager=mgr)
+        runner = SessionRunner(config=cfg, device_manager=mgr, platform=target_platform)
         ok, final_state = runner.recover_to_feed(max_attempts=3)
         if ok:
-            console.print(f"[bold green]✅ Successfully recovered to FYP video feed (state='{final_state}')![/bold green]")
+            console.print(f"[bold green]✅ Successfully recovered to feed (state='{final_state}')![/bold green]")
         else:
             console.print(f"[bold red]❌ Recovery failed: remaining state is '{final_state}'[/bold red]")
 
@@ -304,11 +336,12 @@ def test_screen(
 @app.command()
 def recover_now(
     config_file: str = typer.Option("config/default_config.yaml", help="Path to config file"),
+    platform: str = typer.Option("tiktok", "--platform", "-p", help="Target platform (tiktok or instagram)"),
 ):
     """
-    Executes immediate recovery from any screen/interface back to the clean TikTok FYP feed.
+    Executes immediate recovery from any screen/interface back to the clean TikTok FYP or Instagram Reels feed.
     """
-    test_screen(config_file=config_file, recover=True)
+    test_screen(config_file=config_file, recover=True, platform=platform)
 
 
 @app.command()
@@ -324,6 +357,72 @@ def test_live_recovery(
     if not tester.check_prerequisites():
         raise typer.Exit(1)
     tester.run_all_interface_tests()
+
+
+@app.command()
+def failures(
+    limit: int = typer.Option(20, help="Number of recent failure reports to display"),
+    unresolved: bool = typer.Option(False, "--unresolved", "-u", help="Show only unresolved failures"),
+    category: Optional[str] = typer.Option(None, "--category", "-c", help="Filter by category"),
+    show: Optional[str] = typer.Option(None, "--show", "-s", help="Display full diagnostic report for a failure ID"),
+):
+    """
+    Lists captured failure screenshots and diagnostic reports, or prints a specific report.
+    """
+    from src.safety.failure_reporter import render_markdown_report
+    from src.storage.session_db import SessionDatabase
+
+    db = SessionDatabase()
+    if show:
+        report = db.get_failure_report_by_id(show)
+        if not report:
+            console.print(f"[bold red]Failure report '{escape(show)}' not found.[/bold red]")
+            raise typer.Exit(1)
+        md_path = report.get("report_md_path") or ""
+        if md_path and os.path.isfile(md_path):
+            with open(md_path, "r", encoding="utf-8") as f:
+                console.print(f.read())
+        else:
+            console.print(render_markdown_report(report))
+        return
+
+    items = db.get_failure_reports(
+        limit=limit,
+        category=category,
+        resolved=False if unresolved else None,
+    )
+    if not items:
+        console.print("[green]No matching failure reports found.[/green]")
+        return
+
+    table = Table(title=f"Failure Reports ({len(items)})")
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Time", style="dim")
+    table.add_column("Severity", style="bold")
+    table.add_column("Category", style="yellow")
+    table.add_column("Platform")
+    table.add_column("State")
+    table.add_column("Summary")
+    table.add_column("Shot", justify="center")
+    table.add_column("Status")
+
+    for r in items:
+        sev = str(r.get("severity", "error")).upper()
+        sev_cell = f"[red]{sev}[/red]" if sev == "CRITICAL" else (f"[yellow]{sev}[/yellow]" if sev == "WARNING" else sev)
+        status_cell = "[green]Resolved[/green]" if r.get("resolved") else "[red]Open[/red]"
+        shot_cell = "✅" if (r.get("has_annotated_screenshot") or r.get("has_screenshot")) else "—"
+        table.add_row(
+            str(r.get("failure_id", "")),
+            str(r.get("timestamp", ""))[:19].replace("T", " "),
+            sev_cell,
+            str(r.get("category", "")),
+            str(r.get("platform", "")),
+            str(r.get("detected_state") or "—"),
+            str(r.get("summary") or "")[:60],
+            shot_cell,
+            status_cell,
+        )
+    console.print(table)
 
 
 if __name__ == "__main__":

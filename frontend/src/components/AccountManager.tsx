@@ -9,7 +9,7 @@ import {
   User,
   XCircle,
 } from 'lucide-react';
-import type { AccountProfile, DeviceRecord } from '../types';
+import type { AccountProfile, DeviceRecord, Platform } from '../types';
 
 interface AccountManagerProps {
   device: DeviceRecord;
@@ -18,7 +18,7 @@ interface AccountManagerProps {
   switchFeedback: { ok: boolean; msg: string } | null;
   onSelectAccount: (accountId: string) => void;
   onSwitchNow: (accountId: string) => void;
-  onAddAccount: (handle: string, displayName: string, cloneFromId?: string) => Promise<void>;
+  onAddAccount: (handle: string, displayName: string, platform: Platform, cloneFromId?: string) => Promise<void>;
   onToggleAccountEnabled: (account: AccountProfile) => void;
   onDeleteAccount: (accountId: string) => void;
   onRunAllSequentially: () => void;
@@ -39,19 +39,26 @@ export function AccountManager({
   const [showAddForm, setShowAddForm] = useState(false);
   const [newHandle, setNewHandle] = useState('');
   const [newDisplayName, setNewDisplayName] = useState('');
+  const [newPlatform, setNewPlatform] = useState<Platform>('tiktok');
+  const [platformFilter, setPlatformFilter] = useState<'all' | Platform>('all');
   const [cloneFromId, setCloneFromId] = useState('');
   const [isCreating, setIsCreating] = useState(false);
 
   const selectedAcct = device.accounts.find((a) => a.account_id === selectedAccountId) || device.accounts[0];
   const isDeviceBusy = device.session?.state === 'RUNNING' || device.session?.state === 'PAUSED' || Boolean(device.batch?.active);
   const enabledCount = device.accounts.filter((a) => a.enabled).length;
+  const hasTikTok = device.accounts.some((a) => (a.platform || 'tiktok') === 'tiktok');
+  const hasInstagram = device.accounts.some((a) => a.platform === 'instagram');
+  const visibleAccounts = device.accounts.filter(
+    (a) => platformFilter === 'all' || (a.platform || 'tiktok') === platformFilter
+  );
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newHandle.trim()) return;
     setIsCreating(true);
     try {
-      await onAddAccount(newHandle.trim(), newDisplayName.trim(), cloneFromId || undefined);
+      await onAddAccount(newHandle.trim(), newDisplayName.trim(), newPlatform, cloneFromId || undefined);
       setNewHandle('');
       setNewDisplayName('');
       setCloneFromId('');
@@ -64,14 +71,34 @@ export function AccountManager({
   return (
     <div className="bg-[#12131a] border border-gray-800 rounded-2xl p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <User className="w-4 h-4 text-cyan-400" />
           <span className="text-xs font-bold text-white">
-            TikTok Accounts on {device.name}
+            Accounts on {device.name}
           </span>
           <span className="text-[11px] px-2 py-0.5 rounded-full bg-gray-800 text-gray-300">
             {device.accounts.length} profile(s)
           </span>
+          {hasTikTok && hasInstagram && (
+            <div className="flex items-center gap-1 ml-1 bg-gray-900 border border-gray-800 rounded-lg p-0.5">
+              {(['all', 'tiktok', 'instagram'] as const).map((pf) => (
+                <button
+                  key={pf}
+                  type="button"
+                  onClick={() => setPlatformFilter(pf)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-semibold transition ${
+                    platformFilter === pf
+                      ? pf === 'instagram'
+                        ? 'bg-fuchsia-500/25 text-fuchsia-300'
+                        : 'bg-cyan-500/20 text-cyan-300'
+                      : 'text-gray-400 hover:text-gray-200'
+                  }`}
+                >
+                  {pf === 'all' ? 'All' : pf === 'instagram' ? 'IG' : 'TikTok'}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
@@ -80,7 +107,7 @@ export function AccountManager({
               onClick={() => onSwitchNow(selectedAcct.account_id)}
               disabled={isDeviceBusy || switchingAccountId !== null}
               className="px-2.5 py-1.5 rounded-xl bg-purple-600/20 hover:bg-purple-600/30 text-purple-300 border border-purple-500/30 text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-50"
-              title="Use TikTok's built-in Account Switcher on the phone via OCR"
+              title={`Use ${(selectedAcct.platform || 'tiktok') === 'instagram' ? 'Instagram' : 'TikTok'}'s built-in Account Switcher on the phone via OCR`}
             >
               {switchingAccountId === selectedAcct.account_id ? (
                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -113,11 +140,12 @@ export function AccountManager({
 
       {/* Account Pills Strip */}
       <div className="flex flex-wrap gap-2">
-        {device.accounts.map((acct) => {
+        {visibleAccounts.map((acct) => {
           const isSelected = acct.account_id === selectedAccountId;
           const isPhoneActive = acct.account_id === device.active_account_id;
+          const acctPlatform: Platform = acct.platform === 'instagram' ? 'instagram' : 'tiktok';
           const todayVideos = acct.today_usage?.videos_watched ?? 0;
-          const maxVideos = acct.daily_limits?.max_daily_videos ?? 150;
+          const maxVideos = acct.daily_limits?.max_daily_videos ?? (acctPlatform === 'instagram' ? 120 : 150);
 
           return (
             <div
@@ -125,14 +153,44 @@ export function AccountManager({
               onClick={() => onSelectAccount(acct.account_id)}
               className={`cursor-pointer px-3 py-2 rounded-xl border text-xs flex items-center gap-2 transition ${
                 isSelected
-                  ? 'bg-pink-500/15 border-pink-500/40 text-white'
+                  ? acctPlatform === 'instagram'
+                    ? 'bg-fuchsia-500/15 border-fuchsia-500/40 text-white'
+                    : 'bg-pink-500/15 border-pink-500/40 text-white'
                   : 'bg-gray-900/70 border-gray-800 text-gray-300 hover:border-gray-700'
               } ${!acct.enabled ? 'opacity-55' : ''}`}
             >
+              <span
+                className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider border ${
+                  acctPlatform === 'instagram'
+                    ? 'bg-gradient-to-r from-fuchsia-500/20 to-amber-500/20 text-fuchsia-300 border-fuchsia-500/30'
+                    : 'bg-pink-500/15 text-pink-300 border-pink-500/30'
+                }`}
+              >
+                {acctPlatform === 'instagram' ? 'IG' : 'TT'}
+              </span>
               <span className="font-mono font-semibold text-cyan-300">@{acct.handle}</span>
               {isPhoneActive && (
                 <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-semibold">
                   Active
+                </span>
+              )}
+              {acct.warming_stage && (
+                <span
+                  title={`${acct.warming_stage.label} (${acct.warming_stage.completed_sessions} completed sessions)`}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                    acct.warming_stage.stage_id === 'stage_1_seed'
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                      : acct.warming_stage.stage_id === 'stage_2_blend'
+                      ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                      : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                  }`}
+                >
+                  {acct.warming_stage.stage_id === 'stage_1_seed'
+                    ? 'S1'
+                    : acct.warming_stage.stage_id === 'stage_2_blend'
+                    ? 'S2'
+                    : 'S3'}{' '}
+                  · {acct.warming_stage.search_ratio_percent}% Search
                 </span>
               )}
               <span className="text-[10px] text-gray-400">
@@ -203,12 +261,23 @@ export function AccountManager({
 
       {/* Add Account Form */}
       {showAddForm && (
-        <form onSubmit={handleCreate} className="p-3 rounded-xl bg-gray-900/90 border border-gray-800 grid grid-cols-1 sm:grid-cols-4 gap-2">
+        <form onSubmit={handleCreate} className="p-3 rounded-xl bg-gray-900/90 border border-gray-800 grid grid-cols-1 sm:grid-cols-5 gap-2">
+          <select
+            value={newPlatform}
+            onChange={(e) => {
+              setNewPlatform(e.target.value as Platform);
+              setCloneFromId('');
+            }}
+            className="bg-black/50 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-pink-500"
+          >
+            <option value="tiktok">TikTok</option>
+            <option value="instagram">Instagram</option>
+          </select>
           <input
             type="text"
             value={newHandle}
             onChange={(e) => setNewHandle(e.target.value)}
-            placeholder="@tiktok_handle"
+            placeholder={newPlatform === 'instagram' ? '@instagram_handle' : '@tiktok_handle'}
             required
             className="bg-black/50 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-pink-500"
           />
@@ -224,17 +293,23 @@ export function AccountManager({
             onChange={(e) => setCloneFromId(e.target.value)}
             className="bg-black/50 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-gray-300 outline-none"
           >
-            <option value="">Base template config</option>
-            {device.accounts.map((a) => (
-              <option key={a.account_id} value={a.account_id}>
-                Clone from @{a.handle}
-              </option>
-            ))}
+            <option value="">{newPlatform === 'instagram' ? 'IG defaults template' : 'Base template config'}</option>
+            {device.accounts
+              .filter((a) => (a.platform || 'tiktok') === newPlatform)
+              .map((a) => (
+                <option key={a.account_id} value={a.account_id}>
+                  Clone from @{a.handle}
+                </option>
+              ))}
           </select>
           <button
             type="submit"
             disabled={isCreating}
-            className="px-3 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-500 text-white text-xs font-semibold transition disabled:opacity-50"
+            className={`px-3 py-1.5 rounded-lg text-white text-xs font-semibold transition disabled:opacity-50 ${
+              newPlatform === 'instagram'
+                ? 'bg-gradient-to-r from-fuchsia-600 to-amber-600 hover:from-fuchsia-500 hover:to-amber-500'
+                : 'bg-pink-600 hover:bg-pink-500'
+            }`}
           >
             {isCreating ? 'Adding...' : 'Create Profile'}
           </button>

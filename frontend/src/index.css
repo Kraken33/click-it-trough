@@ -4,6 +4,18 @@
   color-scheme: dark;
 }
 
+/* Modal dialog scroll containment and backdrop styling */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(4px);
+}
+
 body {
   margin: 0;
   padding: 0;

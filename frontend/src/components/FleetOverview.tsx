@@ -54,7 +54,7 @@ export function FleetOverview({
             <Layers className="w-4 h-4 text-cyan-400" /> Multi-Device Fleet Control
           </h2>
           <p className="text-xs text-gray-400 mt-1">
-            Run multiple connected iPhones in parallel and rotate multiple TikTok accounts per device.
+            Run multiple connected iPhones in parallel and rotate multiple TikTok &amp; Instagram accounts per device.
           </p>
         </div>
         <button
@@ -150,7 +150,7 @@ export function FleetOverview({
                 >
                   {dev.accounts.map((a) => (
                     <option key={a.account_id} value={a.account_id}>
-                      @{a.handle} ({a.today_usage?.videos_watched ?? 0}/{a.daily_limits?.max_daily_videos ?? 150})
+                      [{a.platform === 'instagram' ? 'IG' : 'TT'}] @{a.handle} ({a.today_usage?.videos_watched ?? 0}/{a.daily_limits?.max_daily_videos ?? 150})
                     </option>
                   ))}
                 </select>

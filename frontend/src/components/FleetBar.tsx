@@ -29,6 +29,10 @@ export function FleetBar({
   const runningCount = devices.filter(
     (d) => d.session?.state === 'RUNNING' || d.session?.state === 'PAUSED' || d.batch?.active
   ).length;
+  const nameCounts = devices.reduce<Record<string, number>>((acc, d) => {
+    acc[d.name] = (acc[d.name] || 0) + 1;
+    return acc;
+  }, {});
 
   return (
     <div className="border-b border-gray-800/80 bg-[#0b0d14] px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
@@ -57,6 +61,7 @@ export function FleetBar({
           const isRunning = dev.session?.state === 'RUNNING' || dev.batch?.active;
           const activeAcct = dev.accounts.find((a) => a.account_id === dev.active_account_id);
           const handleLabel = activeAcct ? `@${activeAcct.handle}` : '';
+          const acctPlatform = activeAcct?.platform === 'instagram' ? 'IG' : 'TT';
 
           return (
             <button
@@ -78,6 +83,20 @@ export function FleetBar({
               />
               <Smartphone className="w-3.5 h-3.5 text-gray-400" />
               <span className="font-semibold">{dev.name}</span>
+              {nameCounts[dev.name] > 1 && dev.model && (
+                <span className="text-[10px] text-gray-400 font-mono">({dev.model})</span>
+              )}
+              {activeAcct && (
+                <span
+                  className={`px-1 py-0.2 rounded text-[9px] font-bold ${
+                    acctPlatform === 'IG'
+                      ? 'bg-fuchsia-500/20 text-fuchsia-300'
+                      : 'bg-pink-500/20 text-pink-300'
+                  }`}
+                >
+                  {acctPlatform}
+                </span>
+              )}
               {handleLabel && (
                 <span className="text-[11px] text-cyan-300/90 font-mono">{handleLabel}</span>
               )}

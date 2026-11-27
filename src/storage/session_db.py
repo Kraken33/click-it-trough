@@ -6,6 +6,7 @@ import sqlite3
 import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
+from ..platforms.base import normalize_platform
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ class SessionDatabase:
                     device_id TEXT NOT NULL,
                     handle TEXT NOT NULL,
                     display_name TEXT DEFAULT '',
+                    platform TEXT DEFAULT 'tiktok',
                     config_overrides TEXT DEFAULT '{}',
                     enabled INTEGER DEFAULT 1,
                     sort_order INTEGER DEFAULT 0,
@@ -67,11 +69,17 @@ class SessionDatabase:
                 );
             """)
 
+            cursor.execute("PRAGMA table_info(accounts);")
+            acct_cols = {row["name"] for row in cursor.fetchall()}
+            if "platform" not in acct_cols:
+                cursor.execute("ALTER TABLE accounts ADD COLUMN platform TEXT DEFAULT 'tiktok';")
+
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS sessions (
                     session_id TEXT PRIMARY KEY,
                     device_id TEXT DEFAULT 'default',
                     account_id TEXT DEFAULT 'default',
+                    platform TEXT DEFAULT 'tiktok',
                     start_time TEXT NOT NULL,
                     end_time TEXT,
                     duration_seconds INTEGER DEFAULT 0,
@@ -86,6 +94,10 @@ class SessionDatabase:
                     lives_skipped INTEGER DEFAULT 0,
                     niche_matched_count INTEGER DEFAULT 0,
                     niche_match_rate REAL DEFAULT 0.0,
+                    search_videos_watched INTEGER DEFAULT 0,
+                    fyp_videos_watched INTEGER DEFAULT 0,
+                    search_blocks_completed INTEGER DEFAULT 0,
+                    warming_stage TEXT DEFAULT '',
                     target_keywords TEXT DEFAULT '[]',
                     exit_reason TEXT DEFAULT ''
                 );
@@ -98,6 +110,16 @@ class SessionDatabase:
                 cursor.execute("ALTER TABLE sessions ADD COLUMN device_id TEXT DEFAULT 'default';")
             if "account_id" not in existing_cols:
                 cursor.execute("ALTER TABLE sessions ADD COLUMN account_id TEXT DEFAULT 'default';")
+            if "platform" not in existing_cols:
+                cursor.execute("ALTER TABLE sessions ADD COLUMN platform TEXT DEFAULT 'tiktok';")
+            if "search_videos_watched" not in existing_cols:
+                cursor.execute("ALTER TABLE sessions ADD COLUMN search_videos_watched INTEGER DEFAULT 0;")
+            if "fyp_videos_watched" not in existing_cols:
+                cursor.execute("ALTER TABLE sessions ADD COLUMN fyp_videos_watched INTEGER DEFAULT 0;")
+            if "search_blocks_completed" not in existing_cols:
+                cursor.execute("ALTER TABLE sessions ADD COLUMN search_blocks_completed INTEGER DEFAULT 0;")
+            if "warming_stage" not in existing_cols:
+                cursor.execute("ALTER TABLE sessions ADD COLUMN warming_stage TEXT DEFAULT '';")
 
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS video_interactions (
@@ -115,14 +137,62 @@ class SessionDatabase:
                     action_comment_viewed INTEGER DEFAULT 0,
                     action_followed INTEGER DEFAULT 0,
                     action_skipped_early INTEGER DEFAULT 0,
+                    source TEXT DEFAULT 'fyp',
+                    seed_term TEXT DEFAULT '',
                     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
                 );
             """)
 
+            cursor.execute("PRAGMA table_info(video_interactions);")
+            vi_cols = {row["name"] for row in cursor.fetchall()}
+            if "source" not in vi_cols:
+                cursor.execute("ALTER TABLE video_interactions ADD COLUMN source TEXT DEFAULT 'fyp';")
+            if "seed_term" not in vi_cols:
+                cursor.execute("ALTER TABLE video_interactions ADD COLUMN seed_term TEXT DEFAULT '';")
+
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_video_session_id ON video_interactions(session_id);")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_start_time ON sessions(start_time DESC);")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_device_account ON sessions(device_id, account_id, start_time DESC);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_platform ON sessions(platform, start_time DESC);")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_accounts_device_id ON accounts(device_id);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_accounts_device_platform ON accounts(device_id, platform);")
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS failure_reports (
+                    failure_id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    session_id TEXT DEFAULT '',
+                    device_id TEXT DEFAULT 'default',
+                    account_id TEXT DEFAULT 'default',
+                    account_handle TEXT DEFAULT '',
+                    platform TEXT DEFAULT 'tiktok',
+                    severity TEXT DEFAULT 'error',
+                    category TEXT NOT NULL,
+                    component TEXT DEFAULT '',
+                    step TEXT DEFAULT '',
+                    summary TEXT DEFAULT '',
+                    detected_state TEXT DEFAULT '',
+                    detected_markers TEXT DEFAULT '[]',
+                    ocr_text TEXT DEFAULT '',
+                    ocr_observations TEXT DEFAULT '[]',
+                    exception_type TEXT DEFAULT '',
+                    exception_message TEXT DEFAULT '',
+                    traceback TEXT DEFAULT '',
+                    breadcrumbs TEXT DEFAULT '[]',
+                    context_json TEXT DEFAULT '{}',
+                    suggested_hints TEXT DEFAULT '[]',
+                    screenshot_path TEXT DEFAULT '',
+                    annotated_screenshot_path TEXT DEFAULT '',
+                    report_json_path TEXT DEFAULT '',
+                    report_md_path TEXT DEFAULT '',
+                    resolved INTEGER DEFAULT 0,
+                    resolution_note TEXT DEFAULT ''
+                );
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_failures_timestamp ON failure_reports(timestamp DESC);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_failures_device_account ON failure_reports(device_id, account_id, timestamp DESC);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_failures_cat_resolved ON failure_reports(category, resolved, timestamp DESC);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_failures_session_id ON failure_reports(session_id);")
             conn.commit()
 
     # ------------------------------------------------------------------
@@ -139,6 +209,7 @@ class SessionDatabase:
     def _row_to_account(row: sqlite3.Row) -> Dict[str, Any]:
         a = dict(row)
         a["enabled"] = bool(a.get("enabled", 1))
+        a["platform"] = normalize_platform(a.get("platform"))
         try:
             parsed = json.loads(a.get("config_overrides") or "{}")
             a["config_overrides"] = parsed if isinstance(parsed, dict) else {}
@@ -243,8 +314,10 @@ class SessionDatabase:
         enabled: bool = True,
         account_id: Optional[str] = None,
         sort_order: Optional[int] = None,
+        platform: str = "tiktok",
     ) -> Dict[str, Any]:
         clean_handle = (handle or "").strip().lstrip("@")
+        clean_platform = normalize_platform(platform)
         if not account_id:
             slug = re.sub(r"[^a-zA-Z0-9]+", "_", clean_handle.lower()).strip("_")[:16] or "acct"
             account_id = f"acc_{slug}_{uuid.uuid4().hex[:6]}"
@@ -262,15 +335,16 @@ class SessionDatabase:
             conn.execute(
                 """
                 INSERT INTO accounts (
-                    account_id, device_id, handle, display_name, config_overrides,
+                    account_id, device_id, handle, display_name, platform, config_overrides,
                     enabled, sort_order, last_warmed_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
                 """,
                 (
                     account_id,
                     device_id,
                     clean_handle,
                     display_name or clean_handle,
+                    clean_platform,
                     overrides_json,
                     1 if enabled else 0,
                     int(sort_order),
@@ -315,7 +389,7 @@ class SessionDatabase:
         if not existing:
             return None
 
-        allowed = {"handle", "display_name", "config_overrides", "enabled", "sort_order", "last_warmed_at", "device_id"}
+        allowed = {"handle", "display_name", "platform", "config_overrides", "enabled", "sort_order", "last_warmed_at", "device_id"}
         updates = []
         params: List[Any] = []
         for k, v in fields.items():
@@ -323,6 +397,8 @@ class SessionDatabase:
                 continue
             if k == "handle":
                 v = str(v).strip().lstrip("@")
+            elif k == "platform":
+                v = normalize_platform(str(v))
             elif k == "config_overrides":
                 v = json.dumps(v if isinstance(v, dict) else {})
             elif k == "enabled":
@@ -377,27 +453,33 @@ class SessionDatabase:
         session_follow_target: int = 0,
         device_id: str = "default",
         account_id: str = "default",
+        warming_stage: str = "",
+        platform: str = "tiktok",
     ) -> bool:
         start_time = start_time or datetime.now().isoformat()
         keywords_json = json.dumps(target_keywords or [])
         device_id = device_id or "default"
         account_id = account_id or "default"
+        warming_stage = warming_stage or ""
+        clean_platform = normalize_platform(platform)
         try:
             with self._get_connection() as conn:
                 conn.execute(
                     """
                     INSERT INTO sessions (
-                        session_id, device_id, account_id, start_time, state, target_keywords, session_follow_target
-                    ) VALUES (?, ?, ?, ?, 'RUNNING', ?, ?)
+                        session_id, device_id, account_id, platform, start_time, state, target_keywords, session_follow_target, warming_stage
+                    ) VALUES (?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?)
                     ON CONFLICT(session_id) DO UPDATE SET
                         state = 'RUNNING',
                         device_id = excluded.device_id,
                         account_id = excluded.account_id,
+                        platform = excluded.platform,
                         start_time = excluded.start_time,
                         target_keywords = excluded.target_keywords,
-                        session_follow_target = excluded.session_follow_target
+                        session_follow_target = excluded.session_follow_target,
+                        warming_stage = excluded.warming_stage
                     """,
-                    (session_id, device_id, account_id, start_time, keywords_json, session_follow_target),
+                    (session_id, device_id, account_id, clean_platform, start_time, keywords_json, session_follow_target, warming_stage),
                 )
                 conn.commit()
             return True
@@ -418,6 +500,10 @@ class SessionDatabase:
         lives_skipped: int,
         niche_matched_count: int,
         state: str = "RUNNING",
+        search_videos_watched: Optional[int] = None,
+        fyp_videos_watched: Optional[int] = None,
+        search_blocks_completed: Optional[int] = None,
+        warming_stage: Optional[str] = None,
     ) -> bool:
         niche_match_rate = round(niche_matched_count / max(videos_watched, 1), 4)
         try:
@@ -435,7 +521,11 @@ class SessionDatabase:
                         lives_skipped = ?,
                         niche_matched_count = ?,
                         niche_match_rate = ?,
-                        state = ?
+                        state = ?,
+                        search_videos_watched = COALESCE(?, search_videos_watched),
+                        fyp_videos_watched = COALESCE(?, fyp_videos_watched),
+                        search_blocks_completed = COALESCE(?, search_blocks_completed),
+                        warming_stage = COALESCE(?, warming_stage)
                     WHERE session_id = ?
                     """,
                     (
@@ -450,6 +540,10 @@ class SessionDatabase:
                         niche_matched_count,
                         niche_match_rate,
                         state,
+                        search_videos_watched,
+                        fyp_videos_watched,
+                        search_blocks_completed,
+                        warming_stage,
                         session_id,
                     ),
                 )
@@ -474,9 +568,13 @@ class SessionDatabase:
         action_followed: bool = False,
         action_skipped_early: bool = False,
         timestamp: Optional[str] = None,
+        source: str = "fyp",
+        seed_term: str = "",
     ) -> bool:
         timestamp = timestamp or datetime.now().isoformat()
         kws_json = json.dumps(matched_keywords or [])
+        source_val = "search" if source == "search" else "fyp"
+        seed_val = (seed_term or "")[:200]
         try:
             with self._get_connection() as conn:
                 conn.execute(
@@ -485,8 +583,9 @@ class SessionDatabase:
                         session_id, timestamp, caption, matched_keywords,
                         is_niche, is_ad, is_live, dwell_time_seconds,
                         action_liked, action_favorited, action_comment_viewed,
-                        action_followed, action_skipped_early
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        action_followed, action_skipped_early,
+                        source, seed_term
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         session_id,
@@ -502,6 +601,8 @@ class SessionDatabase:
                         1 if action_comment_viewed else 0,
                         1 if action_followed else 0,
                         1 if action_skipped_early else 0,
+                        source_val,
+                        seed_val,
                     ),
                 )
                 conn.commit()
@@ -525,6 +626,10 @@ class SessionDatabase:
         state: str = "COMPLETED",
         exit_reason: str = "",
         end_time: Optional[str] = None,
+        search_videos_watched: Optional[int] = None,
+        fyp_videos_watched: Optional[int] = None,
+        search_blocks_completed: Optional[int] = None,
+        warming_stage: Optional[str] = None,
     ) -> bool:
         end_time = end_time or datetime.now().isoformat()
         niche_match_rate = round(niche_matched_count / max(videos_watched, 1), 4)
@@ -545,7 +650,11 @@ class SessionDatabase:
                         niche_matched_count = ?,
                         niche_match_rate = ?,
                         state = ?,
-                        exit_reason = ?
+                        exit_reason = ?,
+                        search_videos_watched = COALESCE(?, search_videos_watched),
+                        fyp_videos_watched = COALESCE(?, fyp_videos_watched),
+                        search_blocks_completed = COALESCE(?, search_blocks_completed),
+                        warming_stage = COALESCE(?, warming_stage)
                     WHERE session_id = ?
                     """,
                     (
@@ -562,6 +671,10 @@ class SessionDatabase:
                         niche_match_rate,
                         state,
                         exit_reason,
+                        search_videos_watched,
+                        fyp_videos_watched,
+                        search_blocks_completed,
+                        warming_stage,
                         session_id,
                     ),
                 )
@@ -575,6 +688,7 @@ class SessionDatabase:
     def _build_session_filters(
         device_id: Optional[str] = None,
         account_id: Optional[str] = None,
+        platform: Optional[str] = None,
         alias: str = "",
     ) -> Tuple[str, List[Any]]:
         prefix = f"{alias}." if alias else ""
@@ -586,6 +700,9 @@ class SessionDatabase:
         if account_id:
             clauses.append(f"{prefix}account_id = ?")
             params.append(account_id)
+        if platform and platform.lower() != "all":
+            clauses.append(f"COALESCE({prefix}platform, 'tiktok') = ?")
+            params.append(normalize_platform(platform))
         if not clauses:
             return "", []
         return "WHERE " + " AND ".join(clauses), params
@@ -594,6 +711,7 @@ class SessionDatabase:
         self,
         account_id: Optional[str] = None,
         device_id: Optional[str] = None,
+        platform: Optional[str] = None,
     ) -> Dict[str, int]:
         today_str = datetime.now().strftime("%Y-%m-%d")
         clauses = ["start_time LIKE ?"]
@@ -604,6 +722,9 @@ class SessionDatabase:
         if device_id:
             clauses.append("device_id = ?")
             params.append(device_id)
+        if platform and platform.lower() != "all":
+            clauses.append("COALESCE(platform, 'tiktok') = ?")
+            params.append(normalize_platform(platform))
         where_sql = " AND ".join(clauses)
         with self._get_connection() as conn:
             row = conn.execute(
@@ -621,14 +742,85 @@ class SessionDatabase:
             ).fetchone()
             return {k: int(row[k]) for k in row.keys()}
 
+    def get_completed_session_count(
+        self,
+        account_id: Optional[str] = None,
+        device_id: Optional[str] = None,
+        platform: Optional[str] = None,
+    ) -> int:
+        clauses = ["state IN ('COMPLETED', 'STOPPED')", "videos_watched > 0"]
+        params: List[Any] = []
+        if account_id:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        if device_id:
+            clauses.append("device_id = ?")
+            params.append(device_id)
+        if platform and platform.lower() != "all":
+            clauses.append("COALESCE(platform, 'tiktok') = ?")
+            params.append(normalize_platform(platform))
+        where_sql = " AND ".join(clauses)
+        with self._get_connection() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM sessions WHERE {where_sql}",
+                params,
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def get_seed_term_stats(
+        self,
+        device_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        platform: Optional[str] = None,
+        limit: int = 12,
+    ) -> List[Dict[str, Any]]:
+        where_sql, params = self._build_session_filters(
+            device_id=device_id, account_id=account_id, platform=platform, alias="s"
+        )
+        extra_filter = "vi.source = 'search' AND trim(vi.seed_term) != ''"
+        if where_sql:
+            combined_where = f"{where_sql} AND {extra_filter}"
+        else:
+            combined_where = f"WHERE {extra_filter}"
+
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    lower(trim(vi.seed_term)) AS seed_term,
+                    COUNT(*) AS videos_watched,
+                    COALESCE(SUM(vi.action_liked), 0) AS likes_count,
+                    COALESCE(SUM(vi.action_favorited), 0) AS favorites_count,
+                    COALESCE(AVG(vi.dwell_time_seconds), 0.0) AS avg_dwell_seconds
+                FROM video_interactions vi
+                JOIN sessions s ON vi.session_id = s.session_id
+                {combined_where}
+                GROUP BY lower(trim(vi.seed_term))
+                ORDER BY videos_watched DESC, likes_count DESC
+                LIMIT ?
+                """,
+                (*params, limit),
+            ).fetchall()
+            return [
+                {
+                    "seed_term": r["seed_term"],
+                    "videos_watched": int(r["videos_watched"]),
+                    "likes_count": int(r["likes_count"]),
+                    "favorites_count": int(r["favorites_count"]),
+                    "avg_dwell_seconds": round(float(r["avg_dwell_seconds"]), 1),
+                }
+                for r in rows
+            ]
+
     def get_sessions(
         self,
         limit: int = 50,
         offset: int = 0,
         device_id: Optional[str] = None,
         account_id: Optional[str] = None,
+        platform: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        where_sql, params = self._build_session_filters(device_id=device_id, account_id=account_id)
+        where_sql, params = self._build_session_filters(device_id=device_id, account_id=account_id, platform=platform)
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -644,6 +836,7 @@ class SessionDatabase:
             results = []
             for row in rows:
                 item = dict(row)
+                item["platform"] = normalize_platform(item.get("platform"))
                 try:
                     item["target_keywords"] = json.loads(item["target_keywords"] or "[]")
                 except Exception:
@@ -659,6 +852,7 @@ class SessionDatabase:
             if not row:
                 return None
             session_data = dict(row)
+            session_data["platform"] = normalize_platform(session_data.get("platform"))
             try:
                 session_data["target_keywords"] = json.loads(session_data["target_keywords"] or "[]")
             except Exception:
@@ -689,6 +883,8 @@ class SessionDatabase:
                 v["action_comment_viewed"] = bool(v["action_comment_viewed"])
                 v["action_followed"] = bool(v["action_followed"])
                 v["action_skipped_early"] = bool(v["action_skipped_early"])
+                v["source"] = v.get("source") or "fyp"
+                v["seed_term"] = v.get("seed_term") or ""
                 videos.append(v)
 
             session_data["videos"] = videos
@@ -701,12 +897,15 @@ class SessionDatabase:
         limit_interactions: int = 150,
         device_id: Optional[str] = None,
         account_id: Optional[str] = None,
+        platform: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Retrieves curated OCR video interaction records across recent sessions.
         Excludes ads and live streams. Prioritizes interactions with high dwell or positive actions.
         """
-        where_sql, filter_params = self._build_session_filters(device_id=device_id, account_id=account_id)
+        where_sql, filter_params = self._build_session_filters(
+            device_id=device_id, account_id=account_id, platform=platform
+        )
         with self._get_connection() as conn:
             cursor = conn.cursor()
             if session_limit and session_limit > 0:
@@ -790,3 +989,270 @@ class SessionDatabase:
         except Exception as e:
             logger.error(f"Error clearing sessions: {e}")
             return False
+
+    # ------------------------------------------------------------------
+    # Failure Reports Persistence & Queries
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_json_field(raw: Any, default: Any) -> Any:
+        if isinstance(raw, type(default)):
+            return raw
+        try:
+            parsed = json.loads(raw or json.dumps(default))
+            return parsed if isinstance(parsed, type(default)) else default
+        except Exception:
+            return default
+
+    def _row_to_failure_report(self, row: sqlite3.Row, include_heavy: bool = True) -> Dict[str, Any]:
+        d = dict(row)
+        d["platform"] = normalize_platform(d.get("platform"))
+        d["resolved"] = bool(d.get("resolved", 0))
+        d["detected_markers"] = self._parse_json_field(d.get("detected_markers"), [])
+        d["suggested_hints"] = self._parse_json_field(d.get("suggested_hints"), [])
+        d["context"] = self._parse_json_field(d.pop("context_json", "{}"), {})
+
+        obs = self._parse_json_field(d.get("ocr_observations"), [])
+        bcs = self._parse_json_field(d.get("breadcrumbs"), [])
+        d["ocr_observations_count"] = len(obs)
+        d["breadcrumbs_count"] = len(bcs)
+
+        if include_heavy:
+            d["ocr_observations"] = obs
+            d["breadcrumbs"] = bcs
+        else:
+            d.pop("ocr_observations", None)
+            d.pop("breadcrumbs", None)
+
+        raw_p = d.get("screenshot_path") or ""
+        ann_p = d.get("annotated_screenshot_path") or ""
+        d["has_screenshot"] = bool(raw_p and os.path.exists(raw_p))
+        d["has_annotated_screenshot"] = bool(ann_p and os.path.exists(ann_p))
+        return d
+
+    def create_failure_report(self, report: Dict[str, Any]) -> bool:
+        try:
+            with self._get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO failure_reports (
+                        failure_id, timestamp, session_id, device_id, account_id, account_handle,
+                        platform, severity, category, component, step, summary,
+                        detected_state, detected_markers, ocr_text, ocr_observations,
+                        exception_type, exception_message, traceback, breadcrumbs,
+                        context_json, suggested_hints, screenshot_path, annotated_screenshot_path,
+                        report_json_path, report_md_path, resolved, resolution_note
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(failure_id) DO UPDATE SET
+                        summary = excluded.summary,
+                        resolved = excluded.resolved,
+                        resolution_note = excluded.resolution_note
+                    """,
+                    (
+                        str(report.get("failure_id") or ""),
+                        str(report.get("timestamp") or datetime.now().isoformat()),
+                        str(report.get("session_id") or ""),
+                        str(report.get("device_id") or "default"),
+                        str(report.get("account_id") or "default"),
+                        str(report.get("account_handle") or ""),
+                        normalize_platform(report.get("platform")),
+                        str(report.get("severity") or "error"),
+                        str(report.get("category") or "unknown_failure"),
+                        str(report.get("component") or ""),
+                        str(report.get("step") or ""),
+                        str(report.get("summary") or "")[:2000],
+                        str(report.get("detected_state") or ""),
+                        json.dumps(report.get("detected_markers") or [], default=str),
+                        str(report.get("ocr_text") or "")[:8000],
+                        json.dumps(report.get("ocr_observations") or [], default=str),
+                        str(report.get("exception_type") or ""),
+                        str(report.get("exception_message") or "")[:2000],
+                        str(report.get("traceback") or "")[:16000],
+                        json.dumps(report.get("breadcrumbs") or [], default=str),
+                        json.dumps(report.get("context") or {}, default=str),
+                        json.dumps(report.get("suggested_hints") or [], default=str),
+                        str(report.get("screenshot_path") or ""),
+                        str(report.get("annotated_screenshot_path") or ""),
+                        str(report.get("report_json_path") or ""),
+                        str(report.get("report_md_path") or ""),
+                        1 if report.get("resolved") else 0,
+                        str(report.get("resolution_note") or ""),
+                    ),
+                )
+                conn.commit()
+            return True
+        except Exception as e:
+            logger.error(f"Error creating failure report {report.get('failure_id')}: {e}")
+            return False
+
+    @staticmethod
+    def _build_failure_filters(
+        device_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        platform: Optional[str] = None,
+        category: Optional[str] = None,
+        severity: Optional[str] = None,
+        resolved: Optional[bool] = None,
+        session_id: Optional[str] = None,
+    ) -> Tuple[str, List[Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if device_id:
+            clauses.append("device_id = ?")
+            params.append(device_id)
+        if account_id:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        if platform and platform.lower() != "all":
+            clauses.append("COALESCE(platform, 'tiktok') = ?")
+            params.append(normalize_platform(platform))
+        if category and category.lower() != "all":
+            clauses.append("category = ?")
+            params.append(category)
+        if severity and severity.lower() != "all":
+            clauses.append("severity = ?")
+            params.append(severity)
+        if resolved is not None:
+            clauses.append("resolved = ?")
+            params.append(1 if resolved else 0)
+        if session_id:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if not clauses:
+            return "", []
+        return "WHERE " + " AND ".join(clauses), params
+
+    def get_failure_reports(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        device_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        platform: Optional[str] = None,
+        category: Optional[str] = None,
+        severity: Optional[str] = None,
+        resolved: Optional[bool] = None,
+        session_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        where_sql, params = self._build_failure_filters(
+            device_id=device_id,
+            account_id=account_id,
+            platform=platform,
+            category=category,
+            severity=severity,
+            resolved=resolved,
+            session_id=session_id,
+        )
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM failure_reports
+                {where_sql}
+                ORDER BY timestamp DESC
+                LIMIT ? OFFSET ?
+                """,
+                (*params, limit, offset),
+            ).fetchall()
+            return [self._row_to_failure_report(r, include_heavy=False) for r in rows]
+
+    def get_failure_report_by_id(self, failure_id: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM failure_reports WHERE failure_id = ?",
+                (failure_id,),
+            ).fetchone()
+            return self._row_to_failure_report(row, include_heavy=True) if row else None
+
+    def get_failure_summary(
+        self,
+        device_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        platform: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        where_sql, params = self._build_failure_filters(
+            device_id=device_id, account_id=account_id, platform=platform
+        )
+        cutoff_24h = datetime.fromtimestamp(datetime.now().timestamp() - 86400).isoformat()
+        with self._get_connection() as conn:
+            row = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN resolved = 0 THEN 1 ELSE 0 END), 0) AS unresolved,
+                    COALESCE(SUM(CASE WHEN severity = 'critical' AND resolved = 0 THEN 1 ELSE 0 END), 0) AS critical,
+                    COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0) AS last_24h
+                FROM failure_reports
+                {where_sql}
+                """,
+                (cutoff_24h, *params),
+            ).fetchone()
+            cat_rows = conn.execute(
+                f"""
+                SELECT category, COUNT(*) AS cnt
+                FROM failure_reports
+                {where_sql}
+                GROUP BY category
+                ORDER BY cnt DESC
+                """,
+                params,
+            ).fetchall()
+            return {
+                "total": int(row["total"]) if row else 0,
+                "unresolved": int(row["unresolved"]) if row else 0,
+                "critical": int(row["critical"]) if row else 0,
+                "last_24h": int(row["last_24h"]) if row else 0,
+                "by_category": {str(r["category"]): int(r["cnt"]) for r in cat_rows},
+            }
+
+    def update_failure_resolution(
+        self,
+        failure_id: str,
+        resolved: bool,
+        resolution_note: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        existing = self.get_failure_report_by_id(failure_id)
+        if not existing:
+            return None
+        with self._get_connection() as conn:
+            if resolution_note is not None:
+                conn.execute(
+                    "UPDATE failure_reports SET resolved = ?, resolution_note = ? WHERE failure_id = ?",
+                    (1 if resolved else 0, str(resolution_note)[:1000], failure_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE failure_reports SET resolved = ? WHERE failure_id = ?",
+                    (1 if resolved else 0, failure_id),
+                )
+            conn.commit()
+        return self.get_failure_report_by_id(failure_id)
+
+    def delete_failure_report(self, failure_id: str) -> Optional[Dict[str, Any]]:
+        existing = self.get_failure_report_by_id(failure_id)
+        if not existing:
+            return None
+        try:
+            with self._get_connection() as conn:
+                conn.execute("DELETE FROM failure_reports WHERE failure_id = ?", (failure_id,))
+                conn.commit()
+            return existing
+        except Exception as e:
+            logger.error(f"Error deleting failure report {failure_id}: {e}")
+            return None
+
+    def clear_failure_reports(self, resolved_only: bool = False) -> List[Dict[str, Any]]:
+        try:
+            with self._get_connection() as conn:
+                if resolved_only:
+                    rows = conn.execute("SELECT * FROM failure_reports WHERE resolved = 1").fetchall()
+                    deleted = [self._row_to_failure_report(r, include_heavy=False) for r in rows]
+                    conn.execute("DELETE FROM failure_reports WHERE resolved = 1")
+                else:
+                    rows = conn.execute("SELECT * FROM failure_reports").fetchall()
+                    deleted = [self._row_to_failure_report(r, include_heavy=False) for r in rows]
+                    conn.execute("DELETE FROM failure_reports")
+                conn.commit()
+            return deleted
+        except Exception as e:
+            logger.error(f"Error clearing failure reports: {e}")
+            return []

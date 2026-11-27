@@ -1,9 +1,13 @@
+import logging
 import re
-from typing import Dict, List, Optional, Tuple
+import time
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageOps, ImageStat
 
 from .ocr import VisionOCR
+
+logger = logging.getLogger(__name__)
 
 
 class ScreenDetector:
@@ -25,6 +29,79 @@ class ScreenDetector:
         r"\bclaim discount\b",
     ]
 
+    # Indicators for opened external ad pages (in-app browser, App Store sheet, white landing pages)
+    AD_PAGE_BROWSER_PATTERNS = [
+        r"\bopen in safari\b",
+        r"\bin safari öffnen\b",
+        r"\bview in safari\b",
+        r"\bоткрыть в safari\b",
+        r"\bвідкрити в safari\b",
+    ]
+
+    AD_PAGE_APPSTORE_PATTERNS = [
+        r"\bin-app purchases\b",
+        r"\bin-app-käufe\b",
+        r"\bвстроенные покупки\b",
+        r"\bapp store\b",
+        r"\bversion history\b",
+        r"\bversionsverlauf\b",
+        r"\bdeveloper\b",
+        r"\bentwickler\b",
+        r"\bage\s+\d+\+",
+        r"\bratings?\b",
+        r"\bbewertungen\b",
+    ]
+
+    AD_PAGE_APPSTORE_ACTION_PATTERNS = [
+        r"\bget\b",
+        r"\bladen\b",
+        r"\bзагрузить\b",
+        r"\bотримати\b",
+        r"\binstall\b",
+        r"\binstallieren\b",
+        r"\bopen\b",
+        r"\böffnen\b",
+    ]
+
+    AD_PAGE_WEB_PATTERNS = [
+        r"\baccept all\b",
+        r"\balle akzeptieren\b",
+        r"\baccept cookies\b",
+        r"\breject all\b",
+        r"\balle ablehnen\b",
+        r"\bmanage preferences\b",
+        r"\bcookie(s|\s+policy|\s+settings)?\b",
+        r"\bprivacy policy\b",
+        r"\bdatenschutz\b",
+        r"\bimpressum\b",
+        r"\bterms of (use|service)\b",
+        r"\bagb\b",
+        r"\badd to cart\b",
+        r"\bin den warenkorb\b",
+        r"\bcheckout\b",
+        r"\bzur kasse\b",
+        r"\bbuy now\b",
+        r"\bjetzt kaufen\b",
+        r"\bfree trial\b",
+        r"\bkostenlos testen\b",
+        r"\bget started\b",
+        r"\bclaim offer\b",
+        r"\border now\b",
+        r"\bvisit website\b",
+        r"\bpowered by\b",
+        r"\bshipping\b",
+        r"\bversand\b",
+        r"\b\d+[.,]\d{2}\s*[€$£]\b",
+        r"[€$£]\s*\d+[.,]\d{2}\b",
+    ]
+
+    AD_PAGE_URL_REGEX = re.compile(
+        r"(?:https?://)?(?:www\.)?[a-z0-9][a-z0-9-]{1,40}\."
+        r"(?:com|net|org|io|co|de|uk|eu|fr|es|it|nl|ch|at|app|shop|store|ai|gg|tv|me|info|biz|online|site|xyz|us|ca|au)"
+        r"(?:/|\b)",
+        re.IGNORECASE,
+    )
+
     # Indicators for interactive security verification / captchas
     CAPTCHA_PATTERNS = [
         r"verify to continue",
@@ -41,7 +118,7 @@ class ScreenDetector:
 
     # Common modal popups
     POPUP_PATTERNS = {
-        "notifications": [r"turn on notifications", r"don't miss notifications", r"enable notifications"],
+        "notifications": [r"turn on notifications", r"don't miss notifications", r"enable notifications", r"would like to send you"],
         "tracking": [r"ask app not to track", r"allow tracking"],
         "rating": [r"enjoying tiktok\?", r"rate tiktok", r"rate us"],
         "update": [r"update tiktok", r"new version available"],
@@ -87,7 +164,7 @@ class ScreenDetector:
         r"соціальні",
         r"недавно добавленные",
         r"нещодавно додані",
-        r"\bwebdriveragent\b",
+        r"\bwebdriveragen",
         r"\btestflight\b",
     ]
 
@@ -109,17 +186,19 @@ class ScreenDetector:
     ]
 
     # Indicators that TikTok comments drawer is open
+    # NOTE: Do NOT include standalone "add comment" here because Search Video Player
+    # permanently displays "Add comment..." at the bottom bar even when closed.
     COMMENT_PATTERNS = [
+        r"\b[\d,.]+[km]?\s+comments?\b",
+        r"\bcomments?\s*\(\d+\)",
         r"\bcomments?\b",
-        r"add comment",
+        r"\bno comments\b",
         r"\breply\b",
-        r"replies",
+        r"\breplies\b",
         r"коментар",
         r"комментар",
         r"відповісти",
         r"ответить",
-        r"додати коментар",
-        r"оставьте комментарий",
     ]
 
     # Indicators that TikTok share drawer / send to sheet is open
@@ -166,8 +245,9 @@ class ScreenDetector:
         r"поиск",
     ]
 
-    # Indicators that search results page (with tabs like Top / Videos / Users) is open
+    # Indicators that search results page (with tabs like Ask / Top / Videos / Users) is open
     SEARCH_RESULTS_TABS = [
+        r"\bask\b",
         r"\btop\b",
         r"\bvideos\b",
         r"\busers\b",
@@ -263,6 +343,71 @@ class ScreenDetector:
 
     def __init__(self, ocr: Optional[VisionOCR] = None):
         self.ocr = ocr or VisionOCR()
+        self._visual_mode: str = "ocr_only"
+        self._visual_threshold: float = 0.75
+        self.visual_verifier: Optional[Any] = None
+        self.action_verifier: Optional[Any] = None
+        self.visual_tracker: Optional[Any] = None
+
+    def configure_visual_verification(self, cfg: Optional[Dict[str, Any]]) -> None:
+        """Enables shadow or hybrid small-box visual verification for TikTok when configured."""
+        if not isinstance(cfg, dict) or not cfg.get("enabled", False):
+            self._visual_mode = "ocr_only"
+            return
+
+        mode = str(cfg.get("mode", "shadow") or "shadow").strip().lower()
+        if mode not in ("shadow", "hybrid", "ocr_only"):
+            mode = "shadow"
+        self._visual_mode = mode
+        self._visual_threshold = float(cfg.get("confidence_threshold", 0.75))
+
+        if mode == "ocr_only":
+            return
+
+        from .visual_verifier import ActionVerifier, VisualShadowTracker
+        from ..platforms.tiktok.visual_signatures import build_tiktok_visual_verifier
+
+        if self.visual_verifier is None:
+            self.visual_verifier = build_tiktok_visual_verifier()
+        if self.action_verifier is None:
+            self.action_verifier = ActionVerifier()
+
+        log_dir = str(cfg.get("log_mismatches_dir", "logs/visual_shadow") or "")
+        max_snaps = int(cfg.get("max_mismatch_snapshots", 50))
+        if self.visual_tracker is None:
+            self.visual_tracker = VisualShadowTracker(
+                mode=mode,
+                confidence_threshold=self._visual_threshold,
+                log_mismatches_dir=log_dir,
+                max_mismatch_snapshots=max_snaps,
+            )
+        else:
+            self.visual_tracker.mode = mode
+            self.visual_tracker.confidence_threshold = self._visual_threshold
+            self.visual_tracker.log_mismatches_dir = log_dir
+            self.visual_tracker.max_mismatch_snapshots = max_snaps
+
+    def detect_screen_state_fast(self, screen_image: Optional[Image.Image]):
+        """Runs zero-OCR small-box visual verification if configured, else returns None."""
+        if self._visual_mode == "ocr_only" or self.visual_verifier is None or screen_image is None:
+            return None
+        try:
+            return self.visual_verifier.classify(screen_image)
+        except Exception as e:
+            logger.debug(f"TikTok fast visual check error: {e}")
+            return None
+
+    def get_visual_verification_stats(self) -> Dict[str, Any]:
+        if self.visual_tracker is not None:
+            stats = self.visual_tracker.get_summary()
+            stats["platform"] = "tiktok"
+            return stats
+        return {
+            "enabled": False,
+            "mode": self._visual_mode,
+            "platform": "tiktok",
+            "total_checks": 0,
+        }
 
     def check_for_captcha(self, screen_image: Image.Image, text: Optional[str] = None) -> bool:
         """
@@ -342,14 +487,30 @@ class ScreenDetector:
             pass
         return False
 
+    def is_app_open(self, screen_image: Image.Image, text: Optional[str] = None) -> Tuple[bool, List[str]]:
+        """Platform-uniform alias for checking whether the target app is open."""
+        return self.is_tiktok_open(screen_image, text=text)
+
+    def has_unfollowed_button(self, screen_image: Image.Image) -> Tuple[bool, Optional[Tuple[float, float]]]:
+        """Platform-uniform alias for detecting the unfollowed Follow button."""
+        return self.has_pink_follow_button(screen_image)
+
+    def is_more_sheet_open(self, screen_image: Image.Image, text: Optional[str] = None) -> Tuple[bool, List[str]]:
+        """Platform-uniform check for '...' More options sheet (used by Instagram Reels)."""
+        return False, []
+
     def is_tiktok_open(self, screen_image: Image.Image, text: Optional[str] = None) -> Tuple[bool, List[str]]:
         """
         Uses OCR to detect whether TikTok UI is currently active on screen.
         Returns (is_open, list_of_matched_indicators).
         """
         raw_text = text.lower() if text is not None else self.ocr.extract_text(screen_image).lower()
+        if self.is_homescreen_open(screen_image, text=raw_text)[0]:
+            return False, []
+        if any(p in raw_text for p in ["icloud required", "enable icloud"]):
+            return False, []
         matched = [p for p in self.TIKTOK_PATTERNS if re.search(p, raw_text)]
-        if matched:
+        if matched and matched != [r"\bhome\b"]:
             return True, matched
 
         # Substring / fuzzy matches in raw text
@@ -387,15 +548,48 @@ class ScreenDetector:
         """
         raw_text = text.lower() if text is not None else self.ocr.extract_text(screen_image).lower()
         matched = [p for p in self.HOMESCREEN_PATTERNS if re.search(p, raw_text)]
-        return len(matched) > 0, matched
+        if matched:
+            return True, matched
+
+        # SpringBoard icon grid without App Library headers: >=2 non-TikTok iOS apps & no TikTok feed tabs
+        has_tiktok_tabs = any(
+            t in raw_text for t in ["for you", "foryou", "following", "inbox", "profile", "für dich", "для вас"]
+        )
+        if not has_tiktok_tabs:
+            springboard_apps = [
+                "whatsapp", "settings", "app store", "facetime", "calendar",
+                "photos", "safari", "threads", "reddit", "netflix",
+                "notion", "linkedin", "testflight", "webdriveragen",
+            ]
+            app_hits = [app for app in springboard_apps if app in raw_text]
+            if len(app_hits) >= 2:
+                return True, app_hits[:3]
+
+        return False, []
 
     def is_comment_input_open(self, screen_image: Image.Image, text: Optional[str] = None) -> Tuple[bool, List[str]]:
         """
         Uses OCR to detect whether the 'Add comment' input section / iOS virtual keyboard is open.
+        When spatial observations are available, restricts keyboard key matching to the lower
+        screen band (cy >= 0.60) so tutorial/cheat-sheet text in post content (e.g. 'Return')
+        does not false-trigger.
         Returns (is_open, list_of_matched_indicators).
         """
         raw_text = text.lower() if text is not None else self.ocr.extract_text(screen_image).lower()
-        matched = [p for p in self.KEYBOARD_PATTERNS if re.search(p, raw_text)]
+        kb_text = raw_text
+        if screen_image is not None and hasattr(self.ocr, "extract_observations"):
+            try:
+                obs = self.ocr.extract_observations(screen_image) or []
+            except Exception:
+                obs = []
+            if obs:
+                kb_text = " ".join(
+                    str(item_txt or "").lower()
+                    for item_txt, _cx, cy, _bw, _bh in obs
+                    if float(cy) >= 0.60
+                )
+
+        matched = [p for p in self.KEYBOARD_PATTERNS if re.search(p, kb_text)]
         # Primary anchor keys that uniquely identify the iOS virtual keyboard
         primary_kb_keys = [
             m for m in matched
@@ -410,11 +604,39 @@ class ScreenDetector:
     def is_comment_section_open(self, screen_image: Image.Image, text: Optional[str] = None) -> Tuple[bool, List[str]]:
         """
         Uses OCR to detect whether the TikTok comment drawer/sheet is open.
+        Filters out permanent 'Add comment...' bars and video reply stickers, and checks
+        vertical sheet bounds (0.33 <= cy <= 0.91) when bounding boxes are available.
         Returns (is_open, list_of_matched_indicators).
         """
         raw_text = text.lower() if text is not None else self.ocr.extract_text(screen_image).lower()
-        matched = [p for p in self.COMMENT_PATTERNS if re.search(p, raw_text)]
-        return len(matched) > 0, matched
+        # Strip non-drawer prompts ("add comment..." bar and "ответьте на комментарий" stickers)
+        cleaned = re.sub(r"add comment\.{0,3}|додати коментар\.{0,3}|оставьте комментарий\.{0,3}", " ", raw_text)
+        cleaned = re.sub(r"ответьт[еи]\s+на\s+комментар[а-яё.]*", " ", cleaned)
+        matched = [p for p in self.COMMENT_PATTERNS if re.search(p, cleaned)]
+        if not matched:
+            return False, []
+
+        # When real bounding-box observations exist, verify at least one marker sits inside
+        # the actual comment drawer sheet (cy between 0.33 and 0.91) rather than top caption/bottom bar
+        if screen_image is not None and hasattr(self.ocr, "extract_observations"):
+            try:
+                obs = self.ocr.extract_observations(screen_image) or []
+            except Exception:
+                obs = []
+            if obs:
+                sheet_hits = []
+                for txt_item, _cx, cy, _w, _h in obs:
+                    if not (0.33 <= float(cy) <= 0.91):
+                        continue
+                    item_clean = txt_item.lower()
+                    item_clean = re.sub(r"add comment\.{0,3}|додати коментар\.{0,3}|оставьте комментарий\.{0,3}", " ", item_clean)
+                    item_clean = re.sub(r"ответьт[еи]\s+на\s+комментар[а-яё.]*", " ", item_clean)
+                    for p in self.COMMENT_PATTERNS:
+                        if re.search(p, item_clean) and p not in sheet_hits:
+                            sheet_hits.append(p)
+                return len(sheet_hits) > 0, sheet_hits
+
+        return True, matched
 
     def is_share_sheet_open(self, screen_image: Image.Image, text: Optional[str] = None) -> Tuple[bool, List[str]]:
         """
@@ -447,8 +669,17 @@ class ScreenDetector:
         is_feed = ("home" in raw_text and ("inbox" in raw_text or "profile" in raw_text)) or any(
             t in raw_text for t in ["for you", "foryou", "following", "для вас", "підписки", "подписки"]
         )
+        # Stories show 'Message...', never a video comment bar or Search Video Player UI.
+        has_comment_bar = any(
+            c in raw_text
+            for c in ["add comment", "добавьте комментарий", "залиште коментар", "додати коментар", "say something"]
+        )
+        if is_feed or has_comment_bar:
+            return False, []
+        if screen_image is not None and self.is_search_video_open(screen_image, text=raw_text)[0]:
+            return False, []
         matched = [p for p in self.STORY_PATTERNS if re.search(p, raw_text)]
-        return (not is_feed and len(matched) > 0), matched
+        return (len(matched) > 0), matched
 
     def has_pink_follow_button(self, screen_image: Image.Image) -> Tuple[bool, Optional[Tuple[float, float]]]:
         """
@@ -484,6 +715,9 @@ class ScreenDetector:
         """
         raw_text = text.lower() if text is not None else self.ocr.extract_text(screen_image).lower()
 
+        if self.is_homescreen_open(screen_image, text=raw_text)[0]:
+            return False, []
+
         # Guard: If top feed tabs ('for you' / 'foryou') are present on screen and NOT in edit profile mode,
         # this is the FYP video feed, NOT a profile page or profile tab!
         if any(re.search(r"\b" + re.escape(t) + r"\b", raw_text) for t in ["for you", "foryou", "für dich", "для вас"]) and not any(w in raw_text for w in ["edit profile", "profil bearbeiten"]):
@@ -517,9 +751,13 @@ class ScreenDetector:
         has_stats_row = bool(re.search(r"\b\d+[,.\d]*\s+\d+[,.\d]*\s+\d+[,.\d]*\b", raw_text))
         has_profile_extra = any(w in raw_text for w in ["just watched", "suggested accounts", "link.bio"])
 
-        # Check for signature pink follow button
+        # Check for signature pink follow button alongside profile text cues so red wallpapers don't false-trigger
         has_pink, _ = self.has_pink_follow_button(screen_image)
-        if has_pink and not has_bottom_bar:
+        has_profile_cue = (
+            has_follow_btn or has_msg_btn or has_following or has_followers
+            or has_likes or has_stats_row or ("@" in raw_text)
+        )
+        if has_pink and not has_bottom_bar and has_profile_cue:
             return True, ["author_profile", "pink_follow_btn"]
 
         if not has_bottom_bar:
@@ -708,6 +946,12 @@ class ScreenDetector:
         if explicit_search:
             return True, explicit_search
 
+        # Search Video Player shows a permanent 'Add comment...' bar without search suggestions/keyboard
+        has_comment_bar = any(c in raw_text for c in ["add comment", "добавьте комментарий", "залиште коментар", "додати коментар"])
+        has_keyboard = any(k in raw_text for k in ["123", "return", "space", "пробел", "пробіл"])
+        if has_comment_bar and not has_keyboard:
+            return False, []
+
         # Check for Discover overlay/drawer (multi-guest / live matching / discover header)
         header_text = self.ocr.extract_header_text(screen_image).lower()
         if "discover" in header_text and not has_bottom_bar:
@@ -749,6 +993,18 @@ class ScreenDetector:
         if re.search(r"see more results|results for|результаты для", raw_text):
             return True, ["explicit_results_marker"]
 
+        if len(matched_tabs) >= 1 and not has_bottom_bar and screen_image is not None:
+            try:
+                from .visual_verifier import FrameView, LayoutProbe
+
+                frame = FrameView(screen_image)
+                g2 = LayoutProbe("grid_2col", "grid_2col", (0.0, 0.20, 1.0, 0.82)).evaluate(frame)
+                wtb = LayoutProbe("white_top_bar", "white_top_bar", (0.0, 0.04, 1.0, 0.16)).evaluate(frame)
+                if g2.passed and wtb.passed:
+                    return True, matched_tabs + ["visual_2col_grid"]
+            except Exception:
+                pass
+
         return False, []
 
     def is_search_video_open(self, screen_image: Image.Image, text: Optional[str] = None) -> Tuple[bool, List[str]]:
@@ -767,23 +1023,29 @@ class ScreenDetector:
         if has_fyp_tabs:
             return False, []
 
-        # If on search results page with tab grid, not full-screen video
+        # If on search results page or search input/keyboard page, not full-screen video
         is_results, _ = self.is_search_results_open(screen_image, text=raw_text)
         if is_results:
             return False, []
+        if any(p in raw_text for p in ["recent searches", "you may like", "trending searches", "search accounts", "clear all"]):
+            return False, []
+        is_kb, _ = self.is_comment_input_open(screen_image, text=raw_text)
+        if is_kb:
+            return False, []
 
-        # Video player indicators: action buttons or comment prompt
-        has_right_sidebar = bool(re.search(r"\b(share|comment|share to|repost|like)\b", raw_text))
-        has_comment_bar = any(c in raw_text for c in ["add comment", "добавьте комментарий", "залиште коментар", "say something"])
+        # Video player indicators: action buttons, sidebar counts, or permanent comment prompt
+        has_right_sidebar = bool(re.search(r"\b(share to|repost)\b", raw_text))
+        sidebar_metrics = self.extract_sidebar_metrics(screen_image) if screen_image is not None else {}
+        has_comment_bar = any(c in raw_text for c in ["add comment", "добавьте комментарий", "залиште коментар", "додати коментар", "say something"])
         has_search_header = any(
             re.search(r"\b" + re.escape(p) + r"\b", header_text)
             for p in ["search", "поиск", "пошук", "find more"]
         )
 
-        if has_search_header and (has_right_sidebar or has_comment_bar):
+        if has_search_header and (has_comment_bar or has_right_sidebar or len(sidebar_metrics) >= 2):
             return True, ["search_video_active", "search_header"]
 
-        if has_comment_bar and has_right_sidebar:
+        if has_comment_bar and (has_right_sidebar or len(sidebar_metrics) >= 1):
             return True, ["search_video_active", "video_controls"]
 
         return False, []
@@ -990,7 +1252,182 @@ class ScreenDetector:
                 return (int(matched_cx * w), int(cy * h))
         return None
 
+    def looks_like_white_ad_page(self, screen_image: Optional[Image.Image]) -> Tuple[bool, Dict[str, float]]:
+        """
+        Zero-OCR ~1ms pixel heuristic for opened white-background ad landing pages / in-app browsers.
+        Requires both high white body/header ratio, absence of dark bottom nav, and non-blank variance.
+        """
+        if screen_image is None:
+            return False, {}
+        try:
+            w, h = screen_image.size
+            if w < 16 or h < 32:
+                return False, {}
+            target_w = min(w, 160)
+            target_h = max(32, int(round(h * (target_w / float(w)))))
+            small = screen_image.resize((target_w, target_h), Image.Resampling.BOX)
+            if small.mode != "RGB":
+                small = small.convert("RGB")
+            rgb = np.asarray(small, dtype=np.uint8)
+            gray = (
+                0.299 * rgb[:, :, 0].astype(np.float32)
+                + 0.587 * rgb[:, :, 1].astype(np.float32)
+                + 0.114 * rgb[:, :, 2].astype(np.float32)
+            )
+            sh = rgb.shape[0]
+            body_rgb = rgb[int(sh * 0.10):int(sh * 0.90), :, :]
+            body_gray = gray[int(sh * 0.10):int(sh * 0.90), :]
+            hdr_gray = gray[int(sh * 0.04):int(sh * 0.115), :]
+            bot_gray = gray[int(sh * 0.905):int(sh * 0.968), :]
+
+            white_ratio = float(
+                np.mean((body_rgb[:, :, 0] >= 220) & (body_rgb[:, :, 1] >= 220) & (body_rgb[:, :, 2] >= 220))
+            )
+            header_white_ratio = float(np.mean(hdr_gray >= 210.0)) if hdr_gray.size else 0.0
+            bottom_dark_ratio = float(np.mean(bot_gray < 50.0)) if bot_gray.size else 0.0
+            body_std = float(body_gray.std()) if body_gray.size else 0.0
+
+            is_white_web = (
+                white_ratio >= 0.45
+                and header_white_ratio >= 0.60
+                and bottom_dark_ratio < 0.45
+                and body_std >= 5.0
+            )
+            return is_white_web, {
+                "white_ratio": round(white_ratio, 3),
+                "header_white_ratio": round(header_white_ratio, 3),
+                "bottom_dark_ratio": round(bottom_dark_ratio, 3),
+                "body_std": round(body_std, 1),
+            }
+        except Exception:
+            return False, {}
+
+    def is_ad_page_open(self, screen_image: Optional[Image.Image], text: Optional[str] = None) -> Tuple[bool, List[str]]:
+        """
+        Detects whether an ad tap opened an in-app browser, App Store install sheet,
+        or white-background external landing page instead of native video playback.
+        """
+        raw_text = text.lower() if text is not None else self.ocr.extract_text(screen_image).lower()
+
+        if screen_image is not None and self.extract_sidebar_metrics(screen_image):
+            return False, []
+
+        native_ui_markers = [
+            r"\breels\b",
+            r"\bfor you\b",
+            r"\bfollowing\b",
+            r"\badd\s+(?:a\s+)?comment\b",
+            r"\boriginal audio\b",
+            r"\boriginalton\b",
+            r"\byour story\b",
+            r"\bask meta ai\b",
+            r"\bedit profile\b",
+            r"\bfollowers\b",
+            r"für dich",
+        ]
+        has_native_app_ui = any(re.search(p, raw_text) for p in native_ui_markers)
+
+        # Signal A: In-app browser chrome / domain URL in top header
+        if screen_image is not None and hasattr(self.ocr, "extract_observations"):
+            try:
+                obs = self.ocr.extract_observations(screen_image) or []
+            except Exception:
+                obs = []
+            top_tokens: List[str] = []
+            for item_txt, _cx, cy, _bw, _bh in obs:
+                if 0.03 <= float(cy) <= 0.135:
+                    clean_tok = item_txt.strip()
+                    low_tok = clean_tok.lower()
+                    top_tokens.append(low_tok)
+                    if not low_tok.startswith("@") and "meta ai" not in low_tok and "search" not in low_tok:
+                        if self.AD_PAGE_URL_REGEX.search(clean_tok):
+                            return True, ["in_app_browser_url"]
+            if top_tokens:
+                top_joined = " ".join(top_tokens)
+                has_dismiss = any(
+                    re.search(r"\b(done|fertig|готово|close|schließen|закрыть|cancel|abbrechen)\b", t)
+                    for t in top_tokens
+                )
+                has_chrome = (
+                    any(t == "aa" or "https" in t or self.AD_PAGE_URL_REGEX.search(t) for t in top_tokens)
+                    or ("aa" in top_joined.split())
+                )
+                if has_dismiss and has_chrome:
+                    return True, ["in_app_browser_chrome"]
+
+        if any(re.search(p, raw_text) for p in self.AD_PAGE_BROWSER_PATTERNS):
+            return True, ["in_app_browser_chrome"]
+
+        # Signal B: iOS App Store install modal / product sheet
+        store_hits = [p for p in self.AD_PAGE_APPSTORE_PATTERNS if re.search(p, raw_text)]
+        action_hits = [p for p in self.AD_PAGE_APPSTORE_ACTION_PATTERNS if re.search(p, raw_text)]
+        if len(store_hits) >= 2 or (len(store_hits) >= 1 and len(action_hits) >= 1 and not has_native_app_ui):
+            return True, ["app_store_sheet"] + store_hits[:2]
+
+        # Signal C: White-background landing webpage (with web/cookie/price cues or non-blank white canvas)
+        if screen_image is not None and not has_native_app_ui:
+            is_white_web, metrics = self.looks_like_white_ad_page(screen_image)
+            web_hits = [p for p in self.AD_PAGE_WEB_PATTERNS if re.search(p, raw_text)]
+            if metrics.get("white_ratio", 0.0) >= 0.45 and metrics.get("bottom_dark_ratio", 1.0) < 0.50 and web_hits:
+                return True, ["white_ad_webview"] + web_hits[:2]
+            if is_white_web and metrics.get("white_ratio", 0.0) >= 0.55 and len(raw_text.strip()) >= 8:
+                return True, ["white_ad_webview"]
+
+        return False, []
+
     def detect_screen_state(self, screen_image: Image.Image) -> Tuple[str, List[str]]:
+        """Classifies the current TikTok iOS screen state (with optional shadow/hybrid visual verification)."""
+        if self._visual_mode == "hybrid" and self.visual_verifier is not None and screen_image is not None:
+            visual_res = self.detect_screen_state_fast(screen_image)
+            if (
+                visual_res is not None
+                and not visual_res.escalate_to_ocr
+                and visual_res.confidence >= self._visual_threshold
+                and visual_res.state in ("search_video", "feed", "search", "profile")
+            ):
+                if self.visual_tracker is not None:
+                    self.visual_tracker.record_page_check(
+                        visual_res, ocr_state=None, ocr_ms=None, used_fast_path=True
+                    )
+                markers = [f"visual:{p.name}" for p in visual_res.probes if p.passed]
+                return visual_res.state, markers
+
+            t_ocr0 = time.perf_counter()
+            ocr_state, ocr_markers = self._detect_screen_state_ocr(screen_image)
+            ocr_ms = (time.perf_counter() - t_ocr0) * 1000.0
+            if visual_res is not None and self.visual_tracker is not None:
+                self.visual_tracker.record_page_check(
+                    visual_res,
+                    ocr_state=ocr_state,
+                    ocr_ms=ocr_ms,
+                    used_fast_path=False,
+                    screen_image=screen_image,
+                )
+            return ocr_state, ocr_markers
+
+        if self._visual_mode == "shadow" and self.visual_verifier is not None and screen_image is not None:
+            visual_res = self.detect_screen_state_fast(screen_image)
+            t_ocr0 = time.perf_counter()
+            ocr_state, ocr_markers = self._detect_screen_state_ocr(screen_image)
+            ocr_ms = (time.perf_counter() - t_ocr0) * 1000.0
+            if visual_res is not None and self.visual_tracker is not None:
+                self.visual_tracker.record_page_check(
+                    visual_res,
+                    ocr_state=ocr_state,
+                    ocr_ms=ocr_ms,
+                    used_fast_path=False,
+                    screen_image=screen_image,
+                )
+                if not self.visual_tracker.states_equivalent(visual_res.state, ocr_state):
+                    logger.info(
+                        f"[VisualShadow:tiktok] mismatch ocr={ocr_state} vs visual={visual_res.state} "
+                        f"(conf={visual_res.confidence:.2f}, vis={visual_res.latency_ms:.1f}ms, ocr={ocr_ms:.1f}ms)"
+                    )
+            return ocr_state, ocr_markers
+
+        return self._detect_screen_state_ocr(screen_image)
+
+    def _detect_screen_state_ocr(self, screen_image: Image.Image) -> Tuple[str, List[str]]:
         """
         Identifies the current screen state:
         - 'feed': Clean FYP video feed.
@@ -1102,6 +1539,16 @@ class ScreenDetector:
         if is_prof:
             return "profile", p_markers
 
+        # 15a. Opened external ad page / in-app browser / App Store sheet
+        is_ad_pg, ad_markers = self.is_ad_page_open(screen_image, text=text)
+        if is_ad_pg:
+            return "ad_page", ad_markers
+
+        # 15b. Search video player check (before wrong_feed_tab / is_tiktok_open so 'Add comment...' never misclassifies as 'feed')
+        is_sv, sv_markers = self.is_search_video_open(screen_image, text=text)
+        if is_sv:
+            return "search_video", sv_markers
+
         # 16. Wrong feed tab check (e.g. on Following / Friends / STEM / Shop header tab)
         is_wrong_tab, wt_markers = self.is_wrong_feed_tab(screen_image)
         if is_wrong_tab:
@@ -1120,12 +1567,12 @@ class ScreenDetector:
         return "unknown", []
 
     # Vertical normalized Y-zones for TikTok right-hand sidebar action counters
-    # (ordered top-to-bottom: likes -> comments -> saves -> shares)
+    # Calibrated from live TikTok captures: likes ~0.531, comments ~0.605, saves ~0.678, shares ~0.753
     METRIC_SLOTS = {
-        "likes": (0.45, 0.585, 0.53),        # (min_cy, max_cy, expected_center_cy)
-        "comments": (0.585, 0.685, 0.635),
-        "saves": (0.685, 0.785, 0.735),
-        "shares": (0.785, 0.94, 0.85),
+        "likes": (0.460, 0.565, 0.531),
+        "comments": (0.565, 0.640, 0.605),
+        "saves": (0.640, 0.715, 0.678),
+        "shares": (0.715, 0.820, 0.753),
     }
 
     def extract_sidebar_metrics(self, screen_image: Image.Image) -> Dict[str, str]:
@@ -1327,4 +1774,12 @@ class ScreenDetector:
             return False, f"Metrics unchanged ({same}) - still on same video"
 
         return False, "NO_METRICS: Unable to confirm video change"
+
+
+def create_screen_detector(platform: Optional[str] = None, ocr: Optional[VisionOCR] = None) -> ScreenDetector:
+    """Factory returning the ScreenDetector implementation for the target platform."""
+    from ..platforms.registry import get_driver
+
+    driver = get_driver(platform)
+    return driver.create_detector(ocr or VisionOCR())
 

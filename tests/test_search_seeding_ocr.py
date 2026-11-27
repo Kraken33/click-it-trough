@@ -380,6 +380,142 @@ class TestSearchSeedingOCR(unittest.TestCase):
             )
         self.assertTrue(ok)
 
+    def test_vision_ocr_uses_cpu_only_and_is_thread_safe(self):
+        import threading
+        from PIL import ImageDraw, ImageFont
+
+        ocr = VisionOCR()
+        if not ocr._has_vision:
+            self.skipTest("Apple Vision not available")
+
+        req = ocr._build_request()
+        if hasattr(req, "usesCPUOnly"):
+            self.assertTrue(bool(req.usesCPUOnly()))
+
+        img = Image.new("RGB", (600, 300), "white")
+        draw = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial.ttf", 32)
+        except Exception:
+            font = ImageFont.load_default()
+        draw.text((40, 80), "For You Following Reels", fill="black", font=font)
+
+        results = []
+        errors = []
+
+        def _worker():
+            try:
+                obs = ocr.extract_observations(img.copy())
+                results.append(" ".join(t for t, *_ in obs).lower())
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, daemon=True) for _ in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=8.0)
+            self.assertFalse(th.is_alive(), "VisionOCR worker thread hung")
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 4)
+        for text in results:
+            self.assertIn("reels", text)
+
+    def test_step4_rejects_motion_fallback_when_still_on_tiktok_search_results_list(self):
+        """Auto-playing tiles in TikTok 2-col search results must NOT trigger Step 4 motion fallback."""
+        detector = MagicMock()
+        detector.is_homescreen_open.return_value = (False, [])
+        detector.is_tiktok_open.return_value = (True, ["for you"])
+        detector.detect_screen_state.return_value = ("feed", ["for you"])
+        detector.is_feed_navigation_visible.return_value = True
+        detector.is_search_page_open.return_value = (True, ["you may like"])
+        detector.ocr.extract_header_text.return_value = "figma ai"
+        detector.ocr.extract_text.return_value = "figma ai"
+        detector.is_search_results_open.side_effect = [
+            (True, [r"\btop\b", r"\bvideos\b"]),   # Step 3 confirmed
+            (True, [r"\btop\b", r"\bvideos\b"]),   # Step 4 attempt 1 post_screen still on results list!
+            (False, []),                            # Step 4 attempt 2 opened video
+        ]
+        detector.is_profile_page_open.return_value = (False, [])
+        detector.is_search_video_open.side_effect = [
+            (False, []),                            # Attempt 1 did not open video
+            (True, ["search_video_active"]),        # Attempt 2 opened video
+        ]
+        detector.compute_visual_difference.return_value = (0.25, True)
+        detector.detect_screen_state_fast.return_value = None
+        detector._visual_mode = "ocr_only"
+        detector.detect_popup.return_value = None
+
+        dm = MagicMock()
+        dm.get_screen.return_value = self.dummy_img
+
+        with patch("time.sleep", return_value=None):
+            ok = self.trainer.perform_search_seeding(
+                client=self.mock_client,
+                gesture=self.mock_gesture,
+                term="figma ai",
+                videos_to_watch=1,
+                dwell_min_sec=0.0,
+                dwell_max_sec=0.0,
+                device_manager=dm,
+                detector=detector,
+            )
+
+        self.assertTrue(ok)
+        # Motion diff must NOT have been called on attempt 1 while still on search results list
+        detector.compute_visual_difference.assert_not_called()
+        self.assertEqual(detector.is_search_video_open.call_count, 2)
+
+    def test_step5_detects_drop_back_to_tiktok_search_grid_and_reopens_video(self):
+        """If TikTok drops back to 2-col search grid mid-stream, Step 5 detects via visual+OCR and taps a tile."""
+        detector = MagicMock()
+        detector._visual_mode = "shadow"
+        detector.is_homescreen_open.return_value = (False, [])
+        detector.is_tiktok_open.return_value = (True, ["for you"])
+        detector.is_feed_navigation_visible.return_value = True
+        detector.is_search_page_open.return_value = (True, ["you may like"])
+        detector.ocr.extract_header_text.return_value = "figma ai"
+        detector.ocr.extract_text.return_value = "figma ai"
+        detector.is_search_results_open.return_value = (True, [r"\btop\b", r"\bvideos\b"])
+        detector.is_profile_page_open.return_value = (False, [])
+        detector.is_search_video_open.side_effect = [
+            (True, ["search_video_active"]),   # Step 4 initial open
+            (True, ["search_video_active"]),   # Step 5 re-open after drop-back
+        ]
+        detector.detect_screen_state.side_effect = [
+            ("feed", ["for you"]),             # Step 0 pre-seeding check
+            ("search", ["search_results"]),    # Step 5 OCR confirmation after fast visual spotted 'search'
+            ("feed", ["for you"]),             # Step 6 return to feed
+        ]
+
+        fast_search = MagicMock()
+        fast_search.state = "search"
+        fast_video = MagicMock()
+        fast_video.state = "search_video"
+        detector.detect_screen_state_fast.side_effect = [fast_video, fast_search]
+
+        dm = MagicMock()
+        dm.get_screen.return_value = self.dummy_img
+        handler = MagicMock(return_value={})
+
+        with patch("time.sleep", return_value=None):
+            ok = self.trainer.perform_search_seeding(
+                client=self.mock_client,
+                gesture=self.mock_gesture,
+                term="figma ai",
+                videos_to_watch=2,
+                dwell_min_sec=0.0,
+                dwell_max_sec=0.0,
+                device_manager=dm,
+                detector=detector,
+                video_handler=handler,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(handler.call_count, 2)
+        self.assertEqual(detector.is_search_video_open.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

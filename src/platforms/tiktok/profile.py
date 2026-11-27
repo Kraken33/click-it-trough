@@ -1,0 +1,41 @@
+from ..base import PLATFORM_TIKTOK, PlatformCoords, PlatformProfile
+
+TIKTOK_COORDS = PlatformCoords(
+    heart_x_range=(0.905, 0.942),
+    heart_y_range=(0.492, 0.510),
+    comments_x_range=(0.905, 0.942),
+    comments_y_range=(0.568, 0.585),
+    bookmark_x_range=(0.905, 0.942),
+    bookmark_y_range=(0.640, 0.656),
+    more_x_range=(0.905, 0.942),
+    more_y_range=(0.640, 0.656),
+    home_tab=(0.10, 0.94),
+    explore_tab=(0.30, 0.94),
+    reels_tab=(0.10, 0.94),
+    profile_tab=(0.90, 0.94),
+    author_handle_x_range=(0.14, 0.28),
+    author_handle_y_range=(0.83, 0.86),
+    profile_first_video_x_range=(0.15, 0.22),
+    profile_first_video_y_range=(0.50, 0.55),
+    follow_btn_x_range=(0.20, 0.28),
+    follow_btn_y_range=(0.255, 0.275),
+    comment_backdrop_x_range=(0.40, 0.60),
+    comment_backdrop_y_range=(0.14, 0.22),
+    comment_close_x_range=(0.932, 0.948),
+    comment_close_y_range=(0.341, 0.353),
+    back_chevron_x_range=(0.050, 0.072),
+    back_chevron_y_range=(0.068, 0.080),
+)
+
+TIKTOK_PROFILE = PlatformProfile(
+    platform_id=PLATFORM_TIKTOK,
+    display_name="TikTok",
+    feed_label="FYP",
+    bundle_id="com.zhiliaoapp.musically",
+    save_via_more_sheet=False,
+    swipe_left_opens_profile=True,
+    search_from_bottom_bar=False,
+    follow_button_color="pink",
+    coords=TIKTOK_COORDS,
+    default_config_overrides={},
+)

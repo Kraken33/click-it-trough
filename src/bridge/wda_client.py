@@ -378,6 +378,30 @@ class WDAClient:
             logger.debug(f"Error navigating to homescreen: {e}")
             return False
 
+    def is_app_foreground(self, bundle_id: str) -> Optional[bool]:
+        """Checks whether target iOS bundleId is running in the foreground (XCUIApplicationState == 4)."""
+        try:
+            session_id = self.ensure_session()
+            resp = self.http.post(
+                self._url(f"/session/{session_id}/wda/apps/state"),
+                json={"bundleId": bundle_id},
+                timeout=5.0,
+            )
+            if resp.status_code != 200 or "invalid session id" in resp.text:
+                session_id = self.ensure_session(force_new=True)
+                resp = self.http.post(
+                    self._url(f"/session/{session_id}/wda/apps/state"),
+                    json={"bundleId": bundle_id},
+                    timeout=5.0,
+                )
+            if resp.status_code == 200:
+                val = resp.json().get("value")
+                if isinstance(val, int) and not isinstance(val, bool):
+                    return val == 4
+        except Exception:
+            pass
+        return None
+
     def perform_w3c_actions(self, actions: List[Dict[str, Any]]) -> bool:
         """
         Executes raw W3C Actions API actions on the active session.

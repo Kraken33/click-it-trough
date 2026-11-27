@@ -34,6 +34,8 @@ import {
   Copy,
   Check,
   Key,
+  Layers,
+  Bug,
 } from 'lucide-react';
 import type {
   AccountProfile,
@@ -42,12 +44,14 @@ import type {
   DeviceRecord,
   DeviceStatus,
   NicheSuggestions,
+  Platform,
   SavedSession,
   SessionStats,
 } from './types';
 import { FleetBar } from './components/FleetBar';
 import { FleetOverview } from './components/FleetOverview';
 import { AccountManager } from './components/AccountManager';
+import { FailureReportsPanel } from './components/FailureReportsPanel';
 
 function formatDuration(totalSeconds: number): string {
   if (!totalSeconds || totalSeconds <= 0) return '0s';
@@ -203,6 +207,12 @@ export default function App() {
     ads_skipped: 0,
     lives_skipped: 0,
     niche_matched_count: 0,
+    search_videos_watched: 0,
+    fyp_videos_watched: 0,
+    search_blocks_completed: 0,
+    warming_stage: '',
+    current_source: 'FYP',
+    active_seed_term: '',
     current_action: 'System Ready',
     current_dwell_remaining: 0,
     current_caption: '',
@@ -213,8 +223,11 @@ export default function App() {
   const [autoMirror, setAutoMirror] = useState<boolean>(true);
   const [isFetchingScreen, setIsFetchingScreen] = useState<boolean>(false);
   const [config, setConfig] = useState<any>(null);
+  const [showLegacyOcr, setShowLegacyOcr] = useState<boolean>(false);
   const [selectedDuration, setSelectedDuration] = useState<number>(15);
-  const [activeTab, setActiveTab] = useState<'activity' | 'niche' | 'behavior' | 'schedule' | 'analytics'>('activity');
+  const [activeTab, setActiveTab] = useState<'activity' | 'niche' | 'behavior' | 'schedule' | 'analytics' | 'failures'>('activity');
+  const [unresolvedFailuresCount, setUnresolvedFailuresCount] = useState<number>(0);
+  const [failureRefreshNonce, setFailureRefreshNonce] = useState<number>(0);
   const [analyticsSummary, setAnalyticsSummary] = useState<AnalyticsSummary | null>(null);
   const [analyticsTrends, setAnalyticsTrends] = useState<AnalyticsTrends | null>(null);
   const [sessionsList, setSessionsList] = useState<SavedSession[]>([]);
@@ -258,6 +271,7 @@ export default function App() {
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
   const [viewMode, setViewMode] = useState<'device' | 'fleet'>('device');
   const [analyticsScope, setAnalyticsScope] = useState<'account' | 'device' | 'fleet'>('account');
+  const [analyticsPlatform, setAnalyticsPlatform] = useState<'all' | Platform>('all');
   const [deviceScreens, setDeviceScreens] = useState<Record<string, string>>({});
   const [isDiscovering, setIsDiscovering] = useState(false);
   const [isFleetBusy, setIsFleetBusy] = useState(false);
@@ -266,17 +280,54 @@ export default function App() {
   const [switchFeedback, setSwitchFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
 
   const selectedDevice = devices.find((d) => d.device_id === selectedDeviceId) || devices[0] || null;
+  const selectedAccount =
+    selectedDevice?.accounts.find((a) => a.account_id === selectedAccountId) || selectedDevice?.accounts[0] || null;
+  const activePlatform: Platform = selectedAccount?.platform === 'instagram' ? 'instagram' : 'tiktok';
+  const platformName = activePlatform === 'instagram' ? 'Instagram' : 'TikTok';
+  const feedName = activePlatform === 'instagram' ? 'Reels' : 'FYP';
+  const activeWarmingStage = selectedAccount?.warming_stage || analyticsSummary?.warming_stage || null;
   const selectedDeviceIdRef = useRef<string>('');
-  selectedDeviceIdRef.current = selectedDevice?.device_id || selectedDeviceId || 'default';
+  if (selectedDeviceId) {
+    selectedDeviceIdRef.current = selectedDeviceId;
+  } else if (selectedDevice?.device_id) {
+    selectedDeviceIdRef.current = selectedDevice.device_id;
+  }
+  const selectedAccountIdRef = useRef<string>('');
+  selectedAccountIdRef.current = selectedAccountId;
 
   const wsRef = useRef<WebSocket | null>(null);
   const autoDiscoveredRef = useRef(false);
 
-  const deviceActionUrl = (actionPath: string, overrideDeviceId?: string) => {
+  const handleSelectAccount = (aid: string) => {
+    selectedAccountIdRef.current = aid;
+    setSelectedAccountId(aid);
+  };
+
+  const handleSelectDevice = (did: string) => {
+    selectedDeviceIdRef.current = did;
+    setSelectedDeviceId(did);
+    const targetDev = devices.find((d) => d.device_id === did);
+    if (targetDev) {
+      const nextAcct =
+        targetDev.accounts.find((a) => a.account_id === targetDev.active_account_id) ||
+        targetDev.accounts[0];
+      const nextAid = nextAcct ? nextAcct.account_id : '';
+      selectedAccountIdRef.current = nextAid;
+      setSelectedAccountId(nextAid);
+    }
+  };
+
+  const deviceActionUrl = (actionPath: string, overrideDeviceId?: string, includeAccount: boolean = false) => {
     const did = overrideDeviceId || selectedDeviceIdRef.current;
-    return did && did !== ''
-      ? `/api/devices/${encodeURIComponent(did)}/actions/${actionPath}`
-      : `/api/actions/${actionPath}`;
+    const base =
+      did && did !== ''
+        ? `/api/devices/${encodeURIComponent(did)}/actions/${actionPath}`
+        : `/api/actions/${actionPath}`;
+    const curAid = selectedAccountIdRef.current;
+    if (includeAccount && curAid) {
+      return `${base}?account_id=${encodeURIComponent(curAid)}`;
+    }
+    return base;
   };
 
   const getScopeQuery = () => {
@@ -286,26 +337,45 @@ export default function App() {
     } else if (analyticsScope === 'device' && selectedDeviceId) {
       params.set('device_id', selectedDeviceId);
     }
+    if (analyticsPlatform !== 'all') {
+      params.set('platform', analyticsPlatform);
+    }
     return params.toString();
   };
 
-  const applyDevicesList = (list: DeviceRecord[]) => {
+  const applyDevicesList = (rawList: DeviceRecord[]) => {
+    const hasReal = rawList.some((d) => d.device_id !== 'default');
+    const list = hasReal
+      ? rawList.filter(
+          (d) =>
+            d.device_id !== 'default' ||
+            d.session?.state === 'RUNNING' ||
+            d.session?.state === 'PAUSED' ||
+            Boolean(d.batch?.active)
+        )
+      : rawList;
     setDevices(list);
     if (list.length === 0) return;
 
-    const currentDev = list.find((d) => d.device_id === selectedDeviceIdRef.current) || list[0];
-    if (currentDev.device_id !== selectedDeviceId) {
+    const currentDev =
+      list.find((d) => d.device_id === selectedDeviceIdRef.current) ||
+      list.find((d) => d.wda_alive) ||
+      list[0];
+    if (currentDev.device_id !== selectedDeviceIdRef.current) {
+      selectedDeviceIdRef.current = currentDev.device_id;
       setSelectedDeviceId(currentDev.device_id);
     }
     if (currentDev.session) {
       setStats((prev) => ({ ...prev, ...currentDev.session }));
     }
-    const validAcct = currentDev.accounts.find((a) => a.account_id === selectedAccountId);
+    const curAcctId = selectedAccountIdRef.current;
+    const validAcct = currentDev.accounts.find((a) => a.account_id === curAcctId);
     if (!validAcct) {
       const fallbackAcct =
         currentDev.accounts.find((a) => a.account_id === currentDev.active_account_id) ||
         currentDev.accounts[0];
       if (fallbackAcct) {
+        selectedAccountIdRef.current = fallbackAcct.account_id;
         setSelectedAccountId(fallbackAcct.account_id);
       }
     }
@@ -348,14 +418,28 @@ export default function App() {
     }
   };
 
+  const fetchFailureSummary = async () => {
+    try {
+      const res = await fetch('/api/failures/summary');
+      if (res.ok) {
+        const data = await res.json();
+        setUnresolvedFailuresCount(Number(data.unresolved || 0));
+      }
+    } catch (e) {
+      console.debug('Failure summary fetch error', e);
+    }
+  };
+
   // Fetch initial fleet, status and config
   useEffect(() => {
     fetchDevices();
     fetchStatus();
     fetchConfig();
+    fetchFailureSummary();
     const interval = setInterval(() => {
       fetchDevices();
       fetchStatus();
+      fetchFailureSummary();
     }, 4000);
     return () => clearInterval(interval);
   }, []);
@@ -452,6 +536,18 @@ export default function App() {
             });
           } else if (payload.type === 'screen' && payload.image) {
             setScreenB64(payload.image);
+          } else if (payload.type === 'failure_report' && payload.data) {
+            const f = payload.data;
+            setFailureRefreshNonce((n) => n + 1);
+            fetchFailureSummary();
+            setActivityLogs((logs) => [
+              {
+                time: new Date().toLocaleTimeString(),
+                msg: `🚨 Failure [${f.category || 'error'}]: ${f.summary || 'Captured failure report'}`,
+                type: 'failure',
+              },
+              ...logs.slice(0, 50),
+            ]);
           }
         } catch (e) {
           console.error('WS Parse Error', e);
@@ -527,13 +623,14 @@ export default function App() {
 
   const fetchConfig = async () => {
     try {
-      const url = selectedAccountId
-        ? `/api/accounts/${encodeURIComponent(selectedAccountId)}/config`
+      const curAid = selectedAccountIdRef.current;
+      const url = curAid
+        ? `/api/accounts/${encodeURIComponent(curAid)}/config`
         : '/api/config';
       const res = await fetch(url);
       if (res.ok) {
         const data = await res.json();
-        setConfig(selectedAccountId ? data.config : data);
+        setConfig(curAid ? data.config : data);
       }
     } catch (e) {
       console.debug('Config fetch error', e);
@@ -574,7 +671,7 @@ export default function App() {
     if (activeTab === 'analytics') {
       fetchAnalyticsData();
     }
-  }, [activeTab, analyticsScope, selectedDeviceId, selectedAccountId]);
+  }, [activeTab, analyticsScope, analyticsPlatform, selectedDeviceId, selectedAccountId]);
 
   const handleToggleExpandSession = async (sessionId: string) => {
     if (expandedSessionId === sessionId) {
@@ -626,7 +723,7 @@ export default function App() {
 
   const handleStart = async (overrideDeviceId?: string, overrideAccountId?: string) => {
     const did = overrideDeviceId || selectedDeviceIdRef.current;
-    const aid = overrideAccountId || selectedAccountId;
+    const aid = overrideAccountId || selectedAccountIdRef.current;
     const acctPart = aid ? `&account_id=${encodeURIComponent(aid)}` : '';
     const res = await fetch(`${deviceActionUrl('start', did)}?duration_minutes=${selectedDuration}${acctPart}`, {
       method: 'POST',
@@ -695,7 +792,7 @@ export default function App() {
       });
       if (data.switched) {
         if (deviceId === selectedDeviceIdRef.current) {
-          setSelectedAccountId(accountId);
+          handleSelectAccount(accountId);
         }
         await fetchDevices();
         fetchScreen(deviceId);
@@ -707,7 +804,12 @@ export default function App() {
     }
   };
 
-  const handleAddAccount = async (handle: string, displayName: string, cloneFromId?: string) => {
+  const handleAddAccount = async (
+    handle: string,
+    displayName: string,
+    platform: Platform,
+    cloneFromId?: string
+  ) => {
     if (!selectedDevice) return;
     const res = await fetch(`/api/devices/${encodeURIComponent(selectedDevice.device_id)}/accounts`, {
       method: 'POST',
@@ -715,6 +817,7 @@ export default function App() {
       body: JSON.stringify({
         handle,
         display_name: displayName,
+        platform,
         clone_from_account_id: cloneFromId,
       }),
     });
@@ -722,7 +825,7 @@ export default function App() {
       const data = await res.json();
       await fetchDevices();
       if (data.account?.account_id) {
-        setSelectedAccountId(data.account.account_id);
+        handleSelectAccount(data.account.account_id);
       }
     }
   };
@@ -770,7 +873,7 @@ export default function App() {
   const handleTestTags = async () => {
     try {
       setIsTestingTags(true);
-      const res = await fetch(deviceActionUrl('test-tags'), { method: 'POST' });
+      const res = await fetch(deviceActionUrl('test-tags', undefined, true), { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
         setTagTestResult(data);
@@ -815,7 +918,7 @@ export default function App() {
         },
         ...logs.slice(0, 50),
       ]);
-      const res = await fetch(deviceActionUrl('test-swipe'), { method: 'POST' });
+      const res = await fetch(deviceActionUrl('test-swipe', undefined, true), { method: 'POST' });
       const data = await res.json().catch(() => ({ status: 'error' }));
       if (res.ok && data.status === 'ok') {
         setActivityLogs((logs) => [
@@ -853,7 +956,7 @@ export default function App() {
   };
 
   const handleTestLike = async () => {
-    await fetch(deviceActionUrl('test-like'), { method: 'POST' });
+    await fetch(deviceActionUrl('test-like', undefined, true), { method: 'POST' });
   };
 
   const handleTestComment = async () => {
@@ -868,7 +971,7 @@ export default function App() {
         },
         ...logs.slice(0, 50),
       ]);
-      const res = await fetch(deviceActionUrl('test-comment'), { method: 'POST' });
+      const res = await fetch(deviceActionUrl('test-comment', undefined, true), { method: 'POST' });
       const data = await res.json().catch(() => ({ status: 'error', message: 'Invalid response' }));
       if (res.ok && data.status === 'ok') {
         setActivityLogs((logs) => [
@@ -912,17 +1015,17 @@ export default function App() {
       setActivityLogs((logs) => [
         {
           time: new Date().toLocaleTimeString(),
-          msg: "📱 Closing TikTok & returning to iOS home screen (OCR verified)...",
+          msg: `📱 Closing ${platformName} & returning to iOS home screen (OCR verified)...`,
           type: "info",
         },
         ...logs.slice(0, 50),
       ]);
-      const res = await fetch(deviceActionUrl('close-app'), { method: 'POST' });
+      const res = await fetch(deviceActionUrl('close-app', undefined, true), { method: 'POST' });
       if (res.ok) {
         setActivityLogs((logs) => [
           {
             time: new Date().toLocaleTimeString(),
-            msg: "✅ TikTok closed and Home screen verified via OCR",
+            msg: `✅ ${platformName} closed and Home screen verified via OCR`,
             type: "info",
           },
           ...logs.slice(0, 50),
@@ -948,7 +1051,7 @@ export default function App() {
         },
         ...logs.slice(0, 50),
       ]);
-      const res = await fetch(deviceActionUrl('recover-feed'), { method: 'POST' });
+      const res = await fetch(deviceActionUrl('recover-feed', undefined, true), { method: 'POST' });
       const data = await res.json().catch(() => ({ status: 'error' }));
       if (res.ok && data.status === 'ok') {
         setActivityLogs((logs) => [
@@ -981,9 +1084,9 @@ export default function App() {
     setIsSearching(true);
     setActiveSearchTerm(term || 'Niche Seeds');
     try {
-      const baseSearchUrl = deviceActionUrl('trigger-search');
+      const baseSearchUrl = deviceActionUrl('trigger-search', undefined, true);
       const url = term
-        ? `${baseSearchUrl}?term=${encodeURIComponent(term)}`
+        ? `${baseSearchUrl}${baseSearchUrl.includes('?') ? '&' : '?'}term=${encodeURIComponent(term)}`
         : baseSearchUrl;
       await fetch(url, { method: 'POST' });
     } catch (e) {
@@ -1301,9 +1404,19 @@ export default function App() {
           </div>
           <div>
             <h1 className="text-lg font-bold tracking-tight text-white flex items-center gap-2">
-              TikTok iOS Automation <span className="text-xs px-2 py-0.5 rounded-full bg-pink-500/10 text-pink-400 border border-pink-500/20">WDA Core</span>
+              Social iOS Automation
+              <span
+                className={`text-xs px-2 py-0.5 rounded-full border font-semibold ${
+                  activePlatform === 'instagram'
+                    ? 'bg-gradient-to-r from-fuchsia-500/20 to-amber-500/20 text-fuchsia-300 border-fuchsia-500/30'
+                    : 'bg-pink-500/10 text-pink-400 border-pink-500/20'
+                }`}
+              >
+                {platformName} · {feedName}
+              </span>
+              <span className="text-xs px-2 py-0.5 rounded-full bg-gray-800 text-gray-300 border border-gray-700">WDA Core</span>
             </h1>
-            <p className="text-xs text-gray-400">Biometric Emulation & Account Warming Suite</p>
+            <p className="text-xs text-gray-400">Biometric Emulation &amp; Multi-Platform Account Warming Suite</p>
           </div>
         </div>
 
@@ -1384,7 +1497,7 @@ export default function App() {
               onClick={handleCloseApp}
               disabled={isClosingApp}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-800 hover:bg-gray-700 text-amber-400 transition border border-gray-700 flex items-center gap-1.5 ${isClosingApp ? 'opacity-70 cursor-not-allowed' : ''}`}
-              title="Close TikTok and return to iOS home screen"
+              title={`Close ${platformName} and return to iOS home screen`}
             >
               {isClosingApp ? (
                 <>
@@ -1399,7 +1512,7 @@ export default function App() {
               onClick={handleRecoverFeed}
               disabled={isRecoveringFeed}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-800 hover:bg-gray-700 text-teal-400 transition border border-gray-700 flex items-center gap-1.5 ${isRecoveringFeed ? 'opacity-70 cursor-not-allowed' : ''}`}
-              title="Detect page state (comments, share, profile, etc.) and return to TikTok video feed"
+              title={`Detect page state (comments, share, profile, etc.) and return to ${platformName} ${feedName} feed`}
             >
               {isRecoveringFeed ? (
                 <>
@@ -1431,7 +1544,7 @@ export default function App() {
         isDiscovering={isDiscovering}
         isFleetBusy={isFleetBusy}
         onSelectViewMode={setViewMode}
-        onSelectDevice={(did) => setSelectedDeviceId(did)}
+        onSelectDevice={handleSelectDevice}
         onDiscoverDevices={handleDiscoverDevices}
         onStartAllDevices={handleStartAllDevices}
         onStopAllDevices={handleStopAllDevices}
@@ -1443,7 +1556,7 @@ export default function App() {
           <div className="flex items-center gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-400 flex-shrink-0" />
             <span>
-              <strong>Security Challenge Detected:</strong> TikTok requested an interactive verification or captcha. Automation is safely paused. Please complete it on your iPhone.
+              <strong>Security Challenge Detected:</strong> {platformName} requested an interactive verification or action check. Automation is safely paused. Please complete it on your iPhone.
             </span>
           </div>
           <button
@@ -1462,7 +1575,7 @@ export default function App() {
           selectedDuration={selectedDuration}
           wdaLaunching={wdaLaunching}
           onOpenDevice={(did) => {
-            setSelectedDeviceId(did);
+            handleSelectDevice(did);
             setViewMode('device');
           }}
           onStartDevice={(did, aid) => handleStart(did, aid)}
@@ -1483,7 +1596,7 @@ export default function App() {
               selectedAccountId={selectedAccountId}
               switchingAccountId={switchingAccountId}
               switchFeedback={switchFeedback}
-              onSelectAccount={(aid) => setSelectedAccountId(aid)}
+              onSelectAccount={handleSelectAccount}
               onSwitchNow={(aid) => handleSwitchAccountOnDevice(selectedDevice.device_id, aid)}
               onAddAccount={handleAddAccount}
               onToggleAccountEnabled={handleToggleAccountEnabled}
@@ -1552,20 +1665,37 @@ export default function App() {
               )}
 
               {/* Live Overlay: Status & Action Pills */}
-              <div className="absolute top-10 left-3 right-3 flex items-center justify-between pointer-events-none z-10">
-                <span
-                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold backdrop-blur-md shadow ${
-                    stats.state === 'RUNNING'
-                      ? 'bg-emerald-500/80 text-white'
-                      : stats.state === 'PAUSED'
-                      ? 'bg-amber-500/80 text-white'
-                      : stats.state === 'CAPTCHA_HALTED'
-                      ? 'bg-red-500/80 text-white'
-                      : 'bg-gray-800/80 text-gray-300'
-                  }`}
-                >
-                  {stats.state}
-                </span>
+              <div className="absolute top-10 left-3 right-3 flex items-center justify-between pointer-events-none z-10 gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold backdrop-blur-md shadow ${
+                      stats.state === 'RUNNING'
+                        ? 'bg-emerald-500/80 text-white'
+                        : stats.state === 'PAUSED'
+                        ? 'bg-amber-500/80 text-white'
+                        : stats.state === 'CAPTCHA_HALTED'
+                        ? 'bg-red-500/80 text-white'
+                        : 'bg-gray-800/80 text-gray-300'
+                    }`}
+                  >
+                    {stats.state}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-semibold backdrop-blur-md border ${
+                      stats.current_source === 'SEARCH'
+                        ? 'bg-cyan-500/25 text-cyan-200 border-cyan-400/40'
+                        : config?.warming?.fyp_ocr_enabled
+                        ? 'bg-purple-500/25 text-purple-200 border-purple-400/40'
+                        : 'bg-gray-900/75 text-gray-300 border-gray-700'
+                    }`}
+                  >
+                    {stats.current_source === 'SEARCH'
+                      ? `🔍 ${stats.active_seed_term || 'SEARCH'}`
+                      : config?.warming?.fyp_ocr_enabled
+                      ? 'FYP · OCR'
+                      : 'FYP · ZERO-OCR'}
+                  </span>
+                </div>
 
                 {stats.current_dwell_remaining > 0 && (
                   <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-black/70 backdrop-blur-md text-pink-400 border border-pink-500/30 flex items-center gap-1">
@@ -1728,10 +1858,35 @@ export default function App() {
 
             <div className="bg-[#12131a] border border-gray-800/80 p-4 rounded-2xl flex flex-col">
               <span className="text-xs text-cyan-400 font-medium flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-cyan-400" /> Niche Match Rate
+                {config?.warming?.fyp_ocr_enabled ? (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5 text-cyan-400" /> Niche Match Rate
+                  </>
+                ) : (
+                  <>
+                    <Search className="w-3.5 h-3.5 text-cyan-400" /> Search vs FYP
+                  </>
+                )}
               </span>
-              <span className="text-2xl font-bold text-white mt-1">{matchRate}%</span>
-              <span className="text-[11px] text-gray-500 mt-1">{stats.niche_matched_count} niche videos</span>
+              {config?.warming?.fyp_ocr_enabled ? (
+                <>
+                  <span className="text-2xl font-bold text-white mt-1">{matchRate}%</span>
+                  <span className="text-[11px] text-gray-500 mt-1">{stats.niche_matched_count} niche videos</span>
+                </>
+              ) : (
+                <>
+                  <span className="text-2xl font-bold text-white mt-1">
+                    {stats.videos_watched > 0
+                      ? `${Math.round(((stats.search_videos_watched ?? 0) / stats.videos_watched) * 100)}%`
+                      : activeWarmingStage
+                      ? `${activeWarmingStage.search_ratio_percent}%`
+                      : '80%'}
+                  </span>
+                  <span className="text-[11px] text-gray-500 mt-1">
+                    {stats.search_videos_watched ?? 0} search · {stats.fyp_videos_watched ?? 0} FYP
+                  </span>
+                </>
+              )}
             </div>
 
             <div className="bg-[#12131a] border border-gray-800/80 p-4 rounded-2xl flex flex-col">
@@ -1792,7 +1947,7 @@ export default function App() {
                     : 'text-gray-400 hover:text-gray-200'
                 }`}
               >
-                <Tag className="w-3.5 h-3.5" /> Niche Targeting
+                <Search className="w-3.5 h-3.5" /> Search Seeding
               </button>
 
               <button
@@ -1826,6 +1981,22 @@ export default function App() {
                 }`}
               >
                 <BarChart3 className="w-3.5 h-3.5 text-cyan-400" /> Analytics & History
+              </button>
+
+              <button
+                onClick={() => setActiveTab('failures')}
+                className={`flex items-center gap-2 px-3 py-2 text-xs font-semibold rounded-t-xl transition ${
+                  activeTab === 'failures'
+                    ? 'bg-[#12131a] text-red-400 border-t border-x border-gray-800 shadow-sm shadow-red-500/10'
+                    : 'text-gray-400 hover:text-gray-200'
+                }`}
+              >
+                <Bug className="w-3.5 h-3.5 text-red-400" /> Failures
+                {unresolvedFailuresCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-red-500/20 text-red-300 border border-red-500/40 text-[10px] font-mono">
+                    {unresolvedFailuresCount}
+                  </span>
+                )}
               </button>
             </div>
 
@@ -1901,7 +2072,9 @@ export default function App() {
                         <div
                           key={i}
                           className={`p-2 rounded-lg border flex items-center justify-between ${
-                            log.type === 'like'
+                            log.type === 'failure'
+                              ? 'bg-red-500/15 border-red-500/35 text-red-300 font-medium'
+                              : log.type === 'like'
                               ? 'bg-pink-500/10 border-pink-500/20 text-pink-300'
                               : log.type === 'ad'
                               ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
@@ -1919,170 +2092,134 @@ export default function App() {
                 </div>
               )}
 
-              {/* Niche Targeting Tab */}
+              {/* Search Seeding & Warming Stage Tab */}
               {activeTab === 'niche' && config && (
                 <div className="space-y-5">
-                  {/* Apple Vision OCR Toggle Card */}
-                  <div className="p-3 rounded-xl bg-gray-900/80 border border-gray-800 flex items-center justify-between">
-                    <div className="flex flex-col pr-4">
-                      <span className="text-xs text-gray-200 font-semibold flex items-center gap-1.5">
-                        Apple Vision OCR Detection
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-mono">macOS Native</span>
-                      </span>
-                      <span className="text-[11px] text-gray-400 mt-0.5">
-                        Scans on-screen text, captions & stickers to detect niche matches and multiply dwell time.
-                      </span>
+                  {/* Card 1: Warming Stage Progression Card */}
+                  <div className="p-4 rounded-xl bg-gradient-to-br from-cyan-950/40 via-gray-900/90 to-gray-950 border border-cyan-500/30 space-y-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <Layers className="w-4 h-4 text-cyan-400" />
+                          <span className="text-xs font-bold text-white">
+                            Search-First Warming Stage
+                          </span>
+                          <span
+                            className={`text-[10px] px-2 py-0.5 rounded-full font-semibold border ${
+                              activeWarmingStage?.stage_id === 'stage_1_seed'
+                                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                : activeWarmingStage?.stage_id === 'stage_2_blend'
+                                ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                                : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                            }`}
+                          >
+                            {activeWarmingStage?.label || 'Stage 1: Cold Seed'}
+                          </span>
+                          {activeWarmingStage?.is_override && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30">
+                              Manual Override
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-gray-400 mt-1">
+                          Spends deep organic sessions inside Search while swiping {feedName} without slow per-video OCR.
+                        </p>
+                      </div>
+
+                      <div className="text-right">
+                        <span className="text-xs font-bold text-cyan-300">
+                          {activeWarmingStage?.search_ratio_percent ?? 80}% Search / {activeWarmingStage?.fyp_ratio_percent ?? 20}% {feedName}
+                        </span>
+                        <div className="text-[10px] text-gray-400 mt-0.5">
+                          {activeWarmingStage?.completed_sessions ?? 0} completed session(s)
+                          {activeWarmingStage?.next_stage_sessions_required != null &&
+                            !activeWarmingStage.is_override &&
+                            ` • ${activeWarmingStage.sessions_until_next_stage} until next stage`}
+                        </div>
+                      </div>
                     </div>
-                    <label className="relative inline-flex items-center cursor-pointer flex-shrink-0">
-                      <input
-                        type="checkbox"
-                        checked={config.vision?.enabled ?? true}
-                        onChange={(e) => {
-                          const updated = {
-                            ...config,
-                            vision: { ...config.vision, enabled: e.target.checked },
-                          };
-                          setConfig(updated);
-                          handleSaveConfig(updated);
-                        }}
-                        className="sr-only peer"
+
+                    {/* Visual Search / FYP Split Bar */}
+                    <div className="w-full h-2.5 bg-gray-800 rounded-full overflow-hidden flex">
+                      <div
+                        className="h-full bg-gradient-to-r from-cyan-500 to-blue-500 transition-all"
+                        style={{ width: `${activeWarmingStage?.search_ratio_percent ?? 80}%` }}
+                        title="Search Seeding Share"
                       />
-                      <div className="w-9 h-5 bg-gray-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-pink-600"></div>
-                    </label>
+                      <div
+                        className="h-full bg-gray-700/80 transition-all"
+                        style={{ width: `${activeWarmingStage?.fyp_ratio_percent ?? 20}%` }}
+                        title="Zero-OCR FYP Share"
+                      />
+                    </div>
+
+                    {/* Active Stage Parameters Summary */}
+                    <div className="grid grid-cols-3 gap-2 text-[11px]">
+                      <div className="p-2 rounded-lg bg-black/40 border border-gray-800">
+                        <span className="text-gray-500 block text-[10px]">Search Blocks / Session</span>
+                        <span className="text-gray-200 font-semibold">
+                          {activeWarmingStage?.search_blocks_min ?? 2} – {activeWarmingStage?.search_blocks_max ?? 4} blocks
+                        </span>
+                      </div>
+                      <div className="p-2 rounded-lg bg-black/40 border border-gray-800">
+                        <span className="text-gray-500 block text-[10px]">Videos / Seed Term</span>
+                        <span className="text-gray-200 font-semibold">
+                          {activeWarmingStage?.videos_per_term_min ?? 8} – {activeWarmingStage?.videos_per_term_max ?? 14} videos
+                        </span>
+                      </div>
+                      <div className="p-2 rounded-lg bg-black/40 border border-gray-800">
+                        <span className="text-gray-500 block text-[10px]">Search Dwell Range</span>
+                        <span className="text-gray-200 font-semibold">
+                          {activeWarmingStage?.search_dwell_min_sec ?? 10}s – {activeWarmingStage?.search_dwell_max_sec ?? 22}s
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Stage Selector (Auto / Manual Override) */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-cyan-500/15">
+                      <span className="text-[11px] text-gray-400 font-medium">
+                        Stage Mode {selectedAccount ? `(@${selectedAccount.handle})` : ''}:
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {[
+                          { id: 'auto', label: 'Auto Progress' },
+                          { id: 'stage_1_seed', label: 'Stage 1 (80/20)' },
+                          { id: 'stage_2_blend', label: 'Stage 2 (55/45)' },
+                          { id: 'stage_3_maintain', label: 'Stage 3 (30/70)' },
+                        ].map((opt) => {
+                          const currentOverride = config.warming?.stage_override || 'auto';
+                          const isSelected = currentOverride === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => {
+                                const updated = {
+                                  ...config,
+                                  warming: { ...config.warming, mode: 'search_first', stage_override: opt.id },
+                                };
+                                setConfig(updated);
+                                handleSaveConfig(updated);
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                                isSelected
+                                  ? 'bg-cyan-500/25 text-cyan-200 border-cyan-400/50'
+                                  : 'bg-gray-900 text-gray-400 border-gray-700 hover:text-gray-200'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
 
+                  {/* Card 2: Primary Search Seed Terms & Guard Controls */}
                   <div>
                     <div className="flex items-center justify-between mb-1.5">
-                      <label className="text-xs font-semibold text-gray-300">
-                        Target Niche Keywords (OCR matches in captions boost dwell & like rates)
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={handleTestTags}
-                          disabled={isTestingTags}
-                          className="px-2.5 py-1 bg-purple-600/25 hover:bg-purple-600/35 text-purple-300 border border-purple-500/40 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 shadow-sm shadow-purple-500/10 cursor-pointer"
-                          title="Capture current screen and test against niche tags using Apple Vision OCR"
-                        >
-                          {isTestingTags ? (
-                            <>
-                              <RefreshCw className="w-3 h-3 animate-spin text-purple-400" />
-                              Testing Screen...
-                            </>
-                          ) : (
-                            <>
-                              <Sparkles className="w-3 h-3 text-purple-400" />
-                              Test on Tags
-                            </>
-                          )}
-                        </button>
-                        {(config.niche?.target_keywords || []).length > 0 && (
-                          <button
-                            type="button"
-                            onClick={clearAllKeywords}
-                            className="text-[11px] text-gray-500 hover:text-red-400 transition"
-                          >
-                            Clear all ({(config.niche?.target_keywords || []).length})
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    <div className="flex gap-2 mb-2">
-                      <input
-                        type="text"
-                        placeholder="Single or bulk: #kukirin #ausom #lonnyo or kukirin, ausom, lonnyo"
-                        value={newKeyword}
-                        onChange={(e) => setNewKeyword(e.target.value)}
-                        onKeyDown={(e) => e.key === 'Enter' && addKeyword()}
-                        className="flex-1 bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-3 py-2 outline-none focus:border-pink-500"
-                      />
-                      <button
-                        onClick={addKeyword}
-                        className="px-3 py-2 bg-pink-600 hover:bg-pink-500 text-white rounded-lg text-xs font-medium transition whitespace-nowrap"
-                      >
-                        {(() => {
-                          const count = parseBulkInput(newKeyword, true).length;
-                          return count > 1 ? `Add (${count}) Tags` : 'Add Tag';
-                        })()}
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
-                      {(config.niche?.target_keywords || []).map((kw: string) => (
-                        <span
-                          key={kw}
-                          className="px-2.5 py-1 rounded-lg bg-gray-800 text-pink-400 border border-gray-700 text-xs flex items-center gap-1.5"
-                        >
-                          #{kw}
-                          <button
-                            onClick={() => removeKeyword(kw)}
-                            className="text-gray-500 hover:text-red-400"
-                          >
-                            ×
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-
-                    {/* Tag Test Result Card */}
-                    {tagTestResult && (
-                      <div className={`mt-3 p-3.5 rounded-xl border flex flex-col gap-2 transition ${
-                        tagTestResult.is_niche
-                          ? 'bg-purple-950/30 border-purple-500/40 text-purple-200 shadow-md shadow-purple-500/10'
-                          : 'bg-gray-900 border-gray-700 text-gray-300'
-                      }`}>
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-2">
-                            {tagTestResult.is_niche ? (
-                              <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
-                            ) : (
-                              <XCircle className="w-4 h-4 text-amber-400 flex-shrink-0" />
-                            )}
-                            <span className="text-xs font-bold">
-                              {tagTestResult.is_niche
-                                ? `Niche Match Detected: ${tagTestResult.matched_keywords.join(', ')}`
-                                : 'No Target Tags Detected on Screen'}
-                            </span>
-                            {tagTestResult.is_niche && (
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30 font-medium">
-                                Score: {tagTestResult.score} / 1.0 ({tagTestResult.matched_in || 'text'})
-                              </span>
-                            )}
-                          </div>
-                          <button
-                            onClick={() => setTagTestResult(null)}
-                            className="text-gray-400 hover:text-white text-xs px-1"
-                          >
-                            ✕
-                          </button>
-                        </div>
-
-                        {tagTestResult.is_niche ? (
-                          <div className="text-[11px] text-gray-300 flex flex-wrap gap-x-4 gap-y-1">
-                            <span>🎯 <strong>Dwell Multiplier:</strong> {config.dwell_time?.niche_match_multiplier_min ? `${config.dwell_time.niche_match_multiplier_min}x – ${config.dwell_time.niche_match_multiplier_max}x` : '1.8x – 2.8x'} boost</span>
-                            <span>❤️ <strong>Like Chance:</strong> {Math.round((config?.probabilities?.like_niche_min ?? 0.35) * 100)}% – {Math.round((config?.probabilities?.like_niche_max ?? 0.55) * 100)}%</span>
-                            <span>⭐ <strong>Favorite:</strong> {Math.round((config?.probabilities?.favorite_niche_min ?? 0.12) * 100)}% – {Math.round((config?.probabilities?.favorite_niche_max ?? 0.22) * 100)}%</span>
-                            <span>📢 <strong>Sponsored/Ad:</strong> {tagTestResult.is_ad ? 'Yes (skipped)' : 'No (organic)'}</span>
-                          </div>
-                        ) : (
-                          <div className="text-[11px] text-gray-400">
-                            The on-screen text did not contain any of your {(config.niche?.target_keywords || []).length} keywords.
-                          </div>
-                        )}
-
-                        {(tagTestResult.caption || tagTestResult.full_text) && (
-                          <div className="mt-1 p-2 rounded-lg bg-black/40 border border-white/5 text-[10px] font-mono text-gray-300 max-h-20 overflow-y-auto">
-                            <span className="text-gray-500 block text-[9px] uppercase tracking-wider mb-0.5">OCR Detected Text:</span>
-                            {tagTestResult.caption || tagTestResult.full_text}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="border-t border-gray-800 pt-4">
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label className="text-xs font-semibold text-gray-300">
-                        Initial Search Seeding Terms (Searches these queries to steer FYP algorithm)
+                      <label className="text-xs font-semibold text-gray-200">
+                        Search Seed Terms (Primary Recommendation Driver)
                       </label>
                       {(config.niche?.seed_terms || []).length > 0 && (
                         <button
@@ -2101,11 +2238,11 @@ export default function App() {
                         value={newSeedTerm}
                         onChange={(e) => setNewSeedTerm(e.target.value)}
                         onKeyDown={(e) => e.key === 'Enter' && addSeedTerm()}
-                        className="flex-1 bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-3 py-2 outline-none focus:border-pink-500"
+                        className="flex-1 bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-3 py-2 outline-none focus:border-cyan-500"
                       />
                       <button
                         onClick={addSeedTerm}
-                        className="px-3 py-2 bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 rounded-lg text-xs font-medium transition whitespace-nowrap"
+                        className="px-3 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-medium transition whitespace-nowrap"
                       >
                         {(() => {
                           const count = parseBulkInput(newSeedTerm, false).length;
@@ -2113,7 +2250,7 @@ export default function App() {
                         })()}
                       </button>
                     </div>
-                    <div className="flex flex-wrap gap-1.5 mb-3">
+                    <div className="flex flex-wrap gap-1.5 mb-3 max-h-40 overflow-y-auto">
                       {(config.niche?.seed_terms || []).map((term: string) => (
                         <span
                           key={term}
@@ -2122,7 +2259,7 @@ export default function App() {
                           <span>🔍 {term}</span>
                           <button
                             type="button"
-                            title={`Search '${term}' on TikTok now`}
+                            title={`Search '${term}' on ${platformName} now`}
                             onClick={() => handleTriggerSearch(term)}
                             disabled={isSearching}
                             className="px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 hover:text-white text-[10px] font-semibold flex items-center gap-1 transition"
@@ -2139,13 +2276,13 @@ export default function App() {
                       ))}
                     </div>
 
-                    {/* Search Seeding Controls Card */}
+                    {/* Search-First & Periodic FYP Guard Controls */}
                     <div className="p-3 rounded-xl bg-gray-900/80 border border-gray-800 flex flex-col gap-2.5">
                       <div className="flex items-center justify-between">
                         <label className="flex items-center gap-2 cursor-pointer select-none">
                           <input
                             type="checkbox"
-                            checked={!!config.niche?.seed_search_enabled}
+                            checked={config.niche?.seed_search_enabled ?? true}
                             onChange={(e) => {
                               const updated = {
                                 ...config,
@@ -2154,60 +2291,64 @@ export default function App() {
                               setConfig(updated);
                               handleSaveConfig(updated);
                             }}
-                            className="accent-pink-500 rounded cursor-pointer"
+                            className="accent-cyan-500 rounded cursor-pointer"
                           />
-                          <span className="text-xs text-gray-300 font-medium">Random niche search during sessions</span>
+                          <span className="text-xs text-gray-200 font-medium">Enable Search Seeding Blocks during sessions</span>
                         </label>
-                        <div className="flex items-center gap-1.5 text-[11px] text-gray-400">
-                          <span>Searches/session:</span>
+                      </div>
+
+                      <div className="flex items-center justify-between text-[11px] text-gray-400 pt-1.5 border-t border-gray-800/60">
+                        <span>FYP Periodic Guard Interval (CAPTCHA / popup check):</span>
+                        <div className="flex items-center gap-1.5">
                           <input
                             type="number"
-                            min={0}
-                            max={config.niche?.searches_per_session_max ?? 5}
-                            value={config.niche?.searches_per_session_min ?? 0}
+                            min={2}
+                            max={config.warming?.fyp_guard_every_max_videos ?? 8}
+                            value={config.warming?.fyp_guard_every_min_videos ?? 5}
                             onChange={(e) => {
                               const updated = {
                                 ...config,
-                                niche: {
-                                  ...config.niche,
-                                  searches_per_session_min: Number(e.target.value),
+                                warming: {
+                                  ...config.warming,
+                                  fyp_guard_every_min_videos: Number(e.target.value),
                                 },
                               };
                               setConfig(updated);
                               handleSaveConfig(updated);
                             }}
-                            className="w-11 bg-gray-800 border border-gray-700 text-gray-200 text-xs rounded px-1 py-0.5 text-center outline-none focus:border-pink-500"
+                            className="w-11 bg-gray-800 border border-gray-700 text-gray-200 text-xs rounded px-1 py-0.5 text-center outline-none focus:border-cyan-500"
                           />
                           <span>–</span>
                           <input
                             type="number"
-                            min={config.niche?.searches_per_session_min ?? 0}
-                            max={10}
-                            value={config.niche?.searches_per_session_max ?? 2}
+                            min={config.warming?.fyp_guard_every_min_videos ?? 5}
+                            max={20}
+                            value={config.warming?.fyp_guard_every_max_videos ?? 8}
                             onChange={(e) => {
                               const updated = {
                                 ...config,
-                                niche: {
-                                  ...config.niche,
-                                  searches_per_session_max: Number(e.target.value),
+                                warming: {
+                                  ...config.warming,
+                                  fyp_guard_every_max_videos: Number(e.target.value),
                                 },
                               };
                               setConfig(updated);
                               handleSaveConfig(updated);
                             }}
-                            className="w-11 bg-gray-800 border border-gray-700 text-gray-200 text-xs rounded px-1 py-0.5 text-center outline-none focus:border-pink-500"
+                            className="w-11 bg-gray-800 border border-gray-700 text-gray-200 text-xs rounded px-1 py-0.5 text-center outline-none focus:border-cyan-500"
                           />
+                          <span>videos</span>
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-between text-[11px] text-gray-400 pt-1 border-t border-gray-800/60">
-                        <span>Videos/query:</span>
+                      <div className="flex items-center justify-between text-[11px] text-gray-400 pt-1.5 border-t border-gray-800/60">
+                        <span>Manual Search Test Depth (Videos / Dwell):</span>
                         <div className="flex items-center gap-1.5">
                           <input
                             type="number"
                             min={1}
-                            max={config.niche?.seed_videos_max || 8}
-                            value={config.niche?.seed_videos_min ?? 2}
+                            max={config.niche?.seed_videos_max || 20}
+                            value={config.niche?.seed_videos_min ?? 6}
                             onChange={(e) => {
                               const updated = {
                                 ...config,
@@ -2220,14 +2361,14 @@ export default function App() {
                               setConfig(updated);
                               handleSaveConfig(updated);
                             }}
-                            className="w-11 bg-gray-800 border border-gray-700 text-gray-200 text-xs rounded px-1 py-0.5 text-center outline-none focus:border-pink-500"
+                            className="w-11 bg-gray-800 border border-gray-700 text-gray-200 text-xs rounded px-1 py-0.5 text-center outline-none focus:border-cyan-500"
                           />
                           <span>–</span>
                           <input
                             type="number"
                             min={config.niche?.seed_videos_min || 1}
-                            max={12}
-                            value={config.niche?.seed_videos_max ?? 5}
+                            max={25}
+                            value={config.niche?.seed_videos_max ?? 12}
                             onChange={(e) => {
                               const updated = {
                                 ...config,
@@ -2239,20 +2380,15 @@ export default function App() {
                               setConfig(updated);
                               handleSaveConfig(updated);
                             }}
-                            className="w-11 bg-gray-800 border border-gray-700 text-gray-200 text-xs rounded px-1 py-0.5 text-center outline-none focus:border-pink-500"
+                            className="w-11 bg-gray-800 border border-gray-700 text-gray-200 text-xs rounded px-1 py-0.5 text-center outline-none focus:border-cyan-500"
                           />
-                        </div>
-                      </div>
-
-                      <div className="flex items-center justify-between text-[11px] text-gray-400 pt-1 border-t border-gray-800/60">
-                        <span>Seed Video Attention Dwell:</span>
-                        <div className="flex items-center gap-1.5">
+                          <span className="ml-1">vid @</span>
                           <input
                             type="number"
                             step={0.5}
                             min={3}
-                            max={config.niche?.seed_video_dwell_max_sec || 20}
-                            value={config.niche?.seed_video_dwell_min_sec ?? 7.0}
+                            max={config.niche?.seed_video_dwell_max_sec || 30}
+                            value={config.niche?.seed_video_dwell_min_sec ?? 9.0}
                             onChange={(e) => {
                               const updated = {
                                 ...config,
@@ -2264,15 +2400,15 @@ export default function App() {
                               setConfig(updated);
                               handleSaveConfig(updated);
                             }}
-                            className="w-12 bg-gray-800 border border-gray-700 text-gray-200 text-xs rounded px-1 py-0.5 text-center outline-none focus:border-pink-500"
+                            className="w-11 bg-gray-800 border border-gray-700 text-gray-200 text-xs rounded px-1 py-0.5 text-center outline-none focus:border-cyan-500"
                           />
-                          <span>s –</span>
+                          <span>–</span>
                           <input
                             type="number"
                             step={0.5}
                             min={config.niche?.seed_video_dwell_min_sec || 5}
-                            max={35}
-                            value={config.niche?.seed_video_dwell_max_sec ?? 15.0}
+                            max={45}
+                            value={config.niche?.seed_video_dwell_max_sec ?? 18.0}
                             onChange={(e) => {
                               const updated = {
                                 ...config,
@@ -2284,13 +2420,13 @@ export default function App() {
                               setConfig(updated);
                               handleSaveConfig(updated);
                             }}
-                            className="w-12 bg-gray-800 border border-gray-700 text-gray-200 text-xs rounded px-1 py-0.5 text-center outline-none focus:border-pink-500"
+                            className="w-11 bg-gray-800 border border-gray-700 text-gray-200 text-xs rounded px-1 py-0.5 text-center outline-none focus:border-cyan-500"
                           />
                           <span>s</span>
                         </div>
                       </div>
 
-                      <div className="flex gap-2">
+                      <div className="flex gap-2 pt-1">
                         <button
                           type="button"
                           onClick={() => handleTriggerSearch()}
@@ -2305,7 +2441,7 @@ export default function App() {
                           ) : (
                             <>
                               <Search className="w-3.5 h-3.5" />
-                              Trigger Niche Search Seeding
+                              Trigger Search Seeding Now
                             </>
                           )}
                         </button>
@@ -2327,141 +2463,318 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* AI Niche Expansion & Tag Discovery Card */}
-                  <div className="p-4 rounded-xl bg-gradient-to-br from-purple-950/40 via-gray-900 to-gray-950 border border-purple-500/30 flex flex-col gap-3 shadow-lg shadow-purple-950/20">
-                    <div className="flex items-start justify-between">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <Sparkles className="w-4 h-4 text-purple-400" />
-                          <span className="text-xs font-bold text-gray-100">
-                            AI Niche Targeting Expansion
-                          </span>
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 font-mono font-medium border border-purple-500/30">
-                            Lifecycle Discovery
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-gray-400 mt-1 max-w-xl">
-                          Mines historical video captions & hashtags parsed by Apple Vision OCR to discover fresh search seeds and target tags.
-                        </p>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => setShowAiKeyInput(!showAiKeyInput)}
-                        className="px-2 py-1 rounded-lg bg-gray-800/80 hover:bg-gray-800 text-gray-400 hover:text-gray-200 border border-gray-700 text-[11px] flex items-center gap-1.5 transition cursor-pointer"
-                        title="Configure OpenAI API Key & Model"
-                      >
-                        <Key className="w-3 h-3 text-purple-400" />
-                        {aiOpenAiKey ? 'Key Configured' : 'Set API Key'}
-                      </button>
-                    </div>
-
-                    {/* Collapsible API Key & Model Settings */}
-                    {showAiKeyInput && (
-                      <div className="p-3 rounded-lg bg-black/40 border border-gray-800 flex flex-col gap-2">
-                        <div className="flex items-center justify-between text-xs text-gray-300 font-medium">
-                          <span>OpenAI Configuration</span>
-                          <span className="text-[10px] text-gray-500">Stored in browser localStorage</span>
-                        </div>
-                        <div className="flex gap-2">
-                          <input
-                            type="password"
-                            placeholder="sk-proj-..."
-                            value={aiOpenAiKey}
-                            onChange={(e) => {
-                              setAiOpenAiKey(e.target.value);
-                              localStorage.setItem('click_it_openai_key', e.target.value.trim());
-                            }}
-                            className="flex-1 bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-3 py-1.5 outline-none focus:border-purple-500"
-                          />
-                          <select
-                            value={aiModel}
-                            onChange={(e) => setAiModel(e.target.value)}
-                            className="bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-2.5 py-1.5 outline-none focus:border-purple-500 cursor-pointer"
-                          >
-                            <option value="gpt-4o-mini">gpt-4o-mini (Fast & Cheap)</option>
-                            <option value="gpt-4o">gpt-4o (Max Reasoning)</option>
-                          </select>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Scope Selector & Execution Row */}
-                    <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1 border-t border-purple-500/10">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] text-gray-400 font-medium">Session History Scope:</span>
-                        <select
-                          value={aiScope}
-                          onChange={(e: any) => setAiScope(e.target.value)}
-                          className="bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-2.5 py-1.5 outline-none focus:border-purple-500 cursor-pointer"
+                  {/* Card 3: Collapsible Advanced / Legacy FYP OCR Section */}
+                  <div className="rounded-xl border border-gray-800 bg-gray-900/50 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowLegacyOcr((prev) => !prev)}
+                      className="w-full p-3.5 flex items-center justify-between text-left hover:bg-gray-900/80 transition cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Sliders className="w-4 h-4 text-gray-400" />
+                        <span className="text-xs font-semibold text-gray-200">
+                          Advanced / Legacy FYP OCR & Tag Expansion
+                        </span>
+                        <span
+                          className={`text-[10px] px-2 py-0.5 rounded-full font-semibold border ${
+                            config.warming?.fyp_ocr_enabled
+                              ? 'bg-pink-500/15 text-pink-300 border-pink-500/30'
+                              : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          }`}
                         >
-                          <option value="last_1">Last Session Only</option>
-                          <option value="last_5">Last 5 Sessions (Recommended)</option>
-                          <option value="last_10">Last 10 Sessions</option>
-                          <option value="all">All Sessions (Full History)</option>
-                        </select>
+                          {config.warming?.fyp_ocr_enabled
+                            ? 'FYP OCR: ON'
+                            : 'Zero-OCR FYP Active'}
+                        </span>
                       </div>
+                      {showLegacyOcr ? (
+                        <ChevronUp className="w-4 h-4 text-gray-400" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4 text-gray-400" />
+                      )}
+                    </button>
 
-                      <div className="flex items-center gap-2">
-                        {/* Copy Formatted Prompt Button */}
-                        <button
-                          type="button"
-                          onClick={handleCopyLlmPrompt}
-                          disabled={isExportingPrompt}
-                          className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 rounded-lg text-xs font-medium transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                          title="Copy formatted prompt to clipboard for ChatGPT or Claude web"
-                        >
-                          {copiedPrompt ? (
-                            <>
-                              <Check className="w-3.5 h-3.5 text-emerald-400" />
-                              <span className="text-emerald-400">Prompt Copied!</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5 text-gray-400" />
-                              <span>Copy LLM Prompt</span>
-                            </>
+                    {showLegacyOcr && (
+                      <div className="p-4 pt-2 border-t border-gray-800 space-y-5">
+                        {/* Per-Video FYP OCR Toggle */}
+                        <div className="p-3 rounded-xl bg-gray-900/80 border border-gray-800 flex items-center justify-between">
+                          <div className="flex flex-col pr-4">
+                            <span className="text-xs text-gray-200 font-semibold flex items-center gap-1.5">
+                              Enable Per-Video FYP OCR Scanning
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-400 font-mono">
+                                Optional / Slower
+                              </span>
+                            </span>
+                            <span className="text-[11px] text-gray-400 mt-0.5">
+                              Leave OFF for fast Zero-OCR FYP browsing (OCR still runs automatically for Search setup, Account Switching & periodic guards).
+                            </span>
+                          </div>
+                          <label className="relative inline-flex items-center cursor-pointer flex-shrink-0">
+                            <input
+                              type="checkbox"
+                              checked={!!config.warming?.fyp_ocr_enabled}
+                              onChange={(e) => {
+                                const updated = {
+                                  ...config,
+                                  warming: { ...config.warming, fyp_ocr_enabled: e.target.checked },
+                                };
+                                setConfig(updated);
+                                handleSaveConfig(updated);
+                              }}
+                              className="sr-only peer"
+                            />
+                            <div className="w-9 h-5 bg-gray-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-pink-600"></div>
+                          </label>
+                        </div>
+
+                        {/* Legacy Target Niche Keywords */}
+                        <div>
+                          <div className="flex items-center justify-between mb-1.5">
+                            <label className="text-xs font-semibold text-gray-300">
+                              Legacy FYP OCR Target Keywords
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={handleTestTags}
+                                disabled={isTestingTags}
+                                className="px-2.5 py-1 bg-purple-600/25 hover:bg-purple-600/35 text-purple-300 border border-purple-500/40 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 shadow-sm shadow-purple-500/10 cursor-pointer"
+                                title="Capture current screen and test against niche tags using Apple Vision OCR"
+                              >
+                                {isTestingTags ? (
+                                  <>
+                                    <RefreshCw className="w-3 h-3 animate-spin text-purple-400" />
+                                    Testing Screen...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Sparkles className="w-3 h-3 text-purple-400" />
+                                    Test on Tags
+                                  </>
+                                )}
+                              </button>
+                              {(config.niche?.target_keywords || []).length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={clearAllKeywords}
+                                  className="text-[11px] text-gray-500 hover:text-red-400 transition"
+                                >
+                                  Clear all ({(config.niche?.target_keywords || []).length})
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex gap-2 mb-2">
+                            <input
+                              type="text"
+                              placeholder="Single or bulk: #kukirin #ausom #lonnyo or kukirin, ausom, lonnyo"
+                              value={newKeyword}
+                              onChange={(e) => setNewKeyword(e.target.value)}
+                              onKeyDown={(e) => e.key === 'Enter' && addKeyword()}
+                              className="flex-1 bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-3 py-2 outline-none focus:border-pink-500"
+                            />
+                            <button
+                              onClick={addKeyword}
+                              className="px-3 py-2 bg-pink-600 hover:bg-pink-500 text-white rounded-lg text-xs font-medium transition whitespace-nowrap"
+                            >
+                              {(() => {
+                                const count = parseBulkInput(newKeyword, true).length;
+                                return count > 1 ? `Add (${count}) Tags` : 'Add Tag';
+                              })()}
+                            </button>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
+                            {(config.niche?.target_keywords || []).map((kw: string) => (
+                              <span
+                                key={kw}
+                                className="px-2.5 py-1 rounded-lg bg-gray-800 text-pink-400 border border-gray-700 text-xs flex items-center gap-1.5"
+                              >
+                                #{kw}
+                                <button
+                                  onClick={() => removeKeyword(kw)}
+                                  className="text-gray-500 hover:text-red-400"
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+
+                          {/* Tag Test Result Card */}
+                          {tagTestResult && (
+                            <div className={`mt-3 p-3.5 rounded-xl border flex flex-col gap-2 transition ${
+                              tagTestResult.is_niche
+                                ? 'bg-purple-950/30 border-purple-500/40 text-purple-200 shadow-md shadow-purple-500/10'
+                                : 'bg-gray-900 border-gray-700 text-gray-300'
+                            }`}>
+                              <div className="flex items-center justify-between">
+                                <div className="flex items-center gap-2">
+                                  {tagTestResult.is_niche ? (
+                                    <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                                  ) : (
+                                    <XCircle className="w-4 h-4 text-amber-400 flex-shrink-0" />
+                                  )}
+                                  <span className="text-xs font-bold">
+                                    {tagTestResult.is_niche
+                                      ? `Niche Match Detected: ${tagTestResult.matched_keywords.join(', ')}`
+                                      : 'No Target Tags Detected on Screen'}
+                                  </span>
+                                  {tagTestResult.is_niche && (
+                                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30 font-medium">
+                                      Score: {tagTestResult.score} / 1.0 ({tagTestResult.matched_in || 'text'})
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  onClick={() => setTagTestResult(null)}
+                                  className="text-gray-400 hover:text-white text-xs px-1"
+                                >
+                                  ✕
+                                </button>
+                              </div>
+
+                              {(tagTestResult.caption || tagTestResult.full_text) && (
+                                <div className="mt-1 p-2 rounded-lg bg-black/40 border border-white/5 text-[10px] font-mono text-gray-300 max-h-20 overflow-y-auto">
+                                  <span className="text-gray-500 block text-[9px] uppercase tracking-wider mb-0.5">OCR Detected Text:</span>
+                                  {tagTestResult.caption || tagTestResult.full_text}
+                                </div>
+                              )}
+                            </div>
                           )}
-                        </button>
+                        </div>
 
-                        {/* Export JSON Button */}
-                        <button
-                          type="button"
-                          onClick={handleDownloadLlmPromptJson}
-                          disabled={isExportingPrompt}
-                          className="px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 rounded-lg text-xs transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          title="Download curated OCR captions dataset as JSON"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                        </button>
+                        {/* AI Niche Expansion & Tag Discovery Card */}
+                        <div className="p-4 rounded-xl bg-gradient-to-br from-purple-950/40 via-gray-900 to-gray-950 border border-purple-500/30 flex flex-col gap-3 shadow-lg shadow-purple-950/20">
+                          <div className="flex items-start justify-between">
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <Sparkles className="w-4 h-4 text-purple-400" />
+                                <span className="text-xs font-bold text-gray-100">
+                                  AI Niche Targeting Expansion
+                                </span>
+                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 font-mono font-medium border border-purple-500/30">
+                                  Lifecycle Discovery
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-gray-400 mt-1 max-w-xl">
+                                Mines historical video captions & hashtags to suggest fresh search seed terms and target tags.
+                              </p>
+                            </div>
 
-                        {/* Direct OpenAI Execution Button */}
-                        <button
-                          type="button"
-                          onClick={handleGenerateWithAi}
-                          disabled={isGeneratingAi}
-                          className="px-3.5 py-1.5 bg-gradient-to-r from-purple-600 to-pink-600 hover:from-purple-500 hover:to-pink-500 text-white rounded-lg text-xs font-semibold transition flex items-center gap-1.5 shadow-md shadow-purple-500/20 cursor-pointer disabled:opacity-50"
-                        >
-                          {isGeneratingAi ? (
-                            <>
-                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                              Analyzing with AI...
-                            </>
-                          ) : (
-                            <>
-                              <Sparkles className="w-3.5 h-3.5 text-purple-200" />
-                              Generate Tags with AI
-                            </>
+                            <button
+                              type="button"
+                              onClick={() => setShowAiKeyInput(!showAiKeyInput)}
+                              className="px-2 py-1 rounded-lg bg-gray-800/80 hover:bg-gray-800 text-gray-400 hover:text-gray-200 border border-gray-700 text-[11px] flex items-center gap-1.5 transition cursor-pointer"
+                              title="Configure OpenAI API Key & Model"
+                            >
+                              <Key className="w-3 h-3 text-purple-400" />
+                              {aiOpenAiKey ? 'Key Configured' : 'Set API Key'}
+                            </button>
+                          </div>
+
+                          {showAiKeyInput && (
+                            <div className="p-3 rounded-lg bg-black/40 border border-gray-800 flex flex-col gap-2">
+                              <div className="flex items-center justify-between text-xs text-gray-300 font-medium">
+                                <span>OpenAI Configuration</span>
+                                <span className="text-[10px] text-gray-500">Stored in browser localStorage</span>
+                              </div>
+                              <div className="flex gap-2">
+                                <input
+                                  type="password"
+                                  placeholder="sk-proj-..."
+                                  value={aiOpenAiKey}
+                                  onChange={(e) => {
+                                    setAiOpenAiKey(e.target.value);
+                                    localStorage.setItem('click_it_openai_key', e.target.value.trim());
+                                  }}
+                                  className="flex-1 bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-3 py-1.5 outline-none focus:border-purple-500"
+                                />
+                                <select
+                                  value={aiModel}
+                                  onChange={(e) => setAiModel(e.target.value)}
+                                  className="bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-2.5 py-1.5 outline-none focus:border-purple-500 cursor-pointer"
+                                >
+                                  <option value="gpt-4o-mini">gpt-4o-mini (Fast & Cheap)</option>
+                                  <option value="gpt-4o">gpt-4o (Max Reasoning)</option>
+                                </select>
+                              </div>
+                            </div>
                           )}
-                        </button>
-                      </div>
-                    </div>
 
-                    {/* Error Banner */}
-                    {aiError && (
-                      <div className="p-2.5 rounded-lg bg-rose-950/40 border border-rose-500/40 text-rose-300 text-xs flex items-center justify-between">
-                        <span>{aiError}</span>
-                        <button onClick={() => setAiError(null)} className="text-rose-400 hover:text-white px-1">✕</button>
+                          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1 border-t border-purple-500/10">
+                            <div className="flex items-center gap-2">
+                              <span className="text-[11px] text-gray-400 font-medium">Session History Scope:</span>
+                              <select
+                                value={aiScope}
+                                onChange={(e: any) => setAiScope(e.target.value)}
+                                className="bg-gray-900 border border-gray-700 text-gray-200 text-xs rounded-lg px-2.5 py-1.5 outline-none focus:border-purple-500 cursor-pointer"
+                              >
+                                <option value="last_1">Last Session Only</option>
+                                <option value="last_5">Last 5 Sessions (Recommended)</option>
+                                <option value="last_10">Last 10 Sessions</option>
+                                <option value="all">All Sessions (Full History)</option>
+                              </select>
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={handleCopyLlmPrompt}
+                                disabled={isExportingPrompt}
+                                className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 rounded-lg text-xs font-medium transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                title="Copy formatted prompt to clipboard for ChatGPT or Claude web"
+                              >
+                                {copiedPrompt ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                    <span className="text-emerald-400">Prompt Copied!</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3.5 h-3.5 text-gray-400" />
+                                    <span>Copy LLM Prompt</span>
+                                  </>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={handleDownloadLlmPromptJson}
+                                disabled={isExportingPrompt}
+                                className="px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 rounded-lg text-xs transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                title="Download curated OCR captions dataset as JSON"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={handleGenerateWithAi}
+                                disabled={isGeneratingAi}
+                                className="px-3.5 py-1.5 bg-gradient-to-r from-purple-600 to-pink-600 hover:from-purple-500 hover:to-pink-500 text-white rounded-lg text-xs font-semibold transition flex items-center gap-1.5 shadow-md shadow-purple-500/20 cursor-pointer disabled:opacity-50"
+                              >
+                                {isGeneratingAi ? (
+                                  <>
+                                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                    Analyzing with AI...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Sparkles className="w-3.5 h-3.5 text-purple-200" />
+                                    Generate Tags with AI
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          {aiError && (
+                            <div className="p-2.5 rounded-lg bg-rose-950/40 border border-rose-500/40 text-rose-300 text-xs flex items-center justify-between">
+                              <span>{aiError}</span>
+                              <button onClick={() => setAiError(null)} className="text-rose-400 hover:text-white px-1">✕</button>
+                            </div>
+                          )}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -2477,14 +2790,14 @@ export default function App() {
                       </>
                     ) : saveStatus === 'saved' ? (
                       <>
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300" /> Saved to default_config.yaml!
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300" /> Saved!
                       </>
                     ) : (
-                      'Apply & Save Niche Settings'
+                      'Apply & Save Seeding Settings'
                     )}
                   </button>
                   <p className="text-[11px] text-gray-500 text-center">
-                    All added niche tags and seed terms auto-save to config/default_config.yaml.
+                    Settings save {selectedAccount ? `to @${selectedAccount.handle} overrides` : 'to config/default_config.yaml'}.
                   </p>
                 </div>
               )}
@@ -3123,6 +3436,15 @@ export default function App() {
                           className="p-3 bg-gray-900/60 border border-gray-800 rounded-xl flex items-center justify-between gap-3"
                         >
                           <div className="flex items-center gap-3">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                                slot.platform === 'instagram'
+                                  ? 'bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/30'
+                                  : 'bg-pink-500/15 text-pink-300 border-pink-500/30'
+                              }`}
+                            >
+                              {slot.platform === 'instagram' ? 'IG' : 'TT'}
+                            </span>
                             <span className="px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/25 font-mono text-[11px]">
                               @{slot.account_handle}
                             </span>
@@ -3162,29 +3484,49 @@ export default function App() {
                   <div className="p-4 rounded-2xl bg-gradient-to-r from-cyan-950/40 via-blue-950/30 to-gray-900 border border-cyan-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg shadow-cyan-500/5">
                     <div>
                       <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                        <BarChart3 className="w-4 h-4 text-cyan-400" /> TikTok Algorithm Analytics & Session History
+                        <BarChart3 className="w-4 h-4 text-cyan-400" /> Algorithm Analytics &amp; Session History
                       </h3>
                       <p className="text-[11px] text-gray-400 mt-1 max-w-xl leading-relaxed">
                         Persistent session records, itemized video interaction logs, and the 4-Factor Account Warming Health Score.
                       </p>
-                      <div className="flex items-center gap-1.5 mt-2.5">
-                        {(['account', 'device', 'fleet'] as const).map((scope) => (
-                          <button
-                            key={scope}
-                            onClick={() => setAnalyticsScope(scope)}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
-                              analyticsScope === scope
-                                ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
-                                : 'bg-gray-900/70 text-gray-400 border-gray-800 hover:text-gray-200'
-                            }`}
-                          >
-                            {scope === 'account'
-                              ? 'Current Account'
-                              : scope === 'device'
-                              ? 'Current Device'
-                              : 'All Fleet'}
-                          </button>
-                        ))}
+                      <div className="flex flex-wrap items-center gap-2 mt-2.5">
+                        <div className="flex items-center gap-1.5">
+                          {(['account', 'device', 'fleet'] as const).map((scope) => (
+                            <button
+                              key={scope}
+                              onClick={() => setAnalyticsScope(scope)}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                                analyticsScope === scope
+                                  ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                                  : 'bg-gray-900/70 text-gray-400 border-gray-800 hover:text-gray-200'
+                              }`}
+                            >
+                              {scope === 'account'
+                                ? 'Current Account'
+                                : scope === 'device'
+                                ? 'Current Device'
+                                : 'All Fleet'}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="h-4 w-px bg-gray-800" />
+                        <div className="flex items-center gap-1">
+                          {(['all', 'tiktok', 'instagram'] as const).map((pf) => (
+                            <button
+                              key={pf}
+                              onClick={() => setAnalyticsPlatform(pf)}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                                analyticsPlatform === pf
+                                  ? pf === 'instagram'
+                                    ? 'bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/40'
+                                    : 'bg-pink-500/20 text-pink-300 border-pink-500/40'
+                                  : 'bg-gray-900/70 text-gray-400 border-gray-800 hover:text-gray-200'
+                              }`}
+                            >
+                              {pf === 'all' ? 'All Platforms' : pf === 'instagram' ? 'Instagram' : 'TikTok'}
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     </div>
 
@@ -3271,18 +3613,26 @@ export default function App() {
                         </span>
 
                         <p className="text-[10px] text-gray-500 mt-2.5 max-w-[200px] leading-tight">
-                          Weighted composite index assessing FYP algorithm tuning & human-like dwell behavior.
+                          Weighted composite index assessing Search seeding conditioning, engagement balance & human dwell depth.
                         </p>
                       </div>
 
                       {/* Right: 4-Factor Breakdown */}
                       <div className="md:w-2/3 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                        {/* Factor 1: Niche Alignment */}
+                        {/* Factor 1: Search Seeding & Conditioning (or Legacy Niche Alignment) */}
                         <div className="p-3.5 rounded-xl bg-gray-900/50 border border-gray-800 flex flex-col justify-between">
                           <div>
                             <div className="flex items-center justify-between mb-1.5">
                               <span className="text-xs font-semibold text-gray-200 flex items-center gap-1.5">
-                                <Tag className="w-3.5 h-3.5 text-cyan-400" /> Niche Alignment
+                                {analyticsSummary.warming_health_score.factors.niche_alignment.mode === 'legacy_ocr' ? (
+                                  <>
+                                    <Tag className="w-3.5 h-3.5 text-cyan-400" /> Niche Alignment
+                                  </>
+                                ) : (
+                                  <>
+                                    <Search className="w-3.5 h-3.5 text-cyan-400" /> Search Seeding & Conditioning
+                                  </>
+                                )}
                               </span>
                               <span className="text-[10px] text-cyan-400 font-mono font-bold">
                                 40% Weight • {analyticsSummary.warming_health_score.factors.niche_alignment.score} pts
@@ -3323,12 +3673,12 @@ export default function App() {
                           </span>
                         </div>
 
-                        {/* Factor 3: Dwell Differentiation */}
+                        {/* Factor 3: Dwell Depth */}
                         <div className="p-3.5 rounded-xl bg-gray-900/50 border border-gray-800 flex flex-col justify-between">
                           <div>
                             <div className="flex items-center justify-between mb-1.5">
                               <span className="text-xs font-semibold text-gray-200 flex items-center gap-1.5">
-                                <Clock className="w-3.5 h-3.5 text-purple-400" /> Dwell Quality
+                                <Clock className="w-3.5 h-3.5 text-purple-400" /> Dwell Depth
                               </span>
                               <span className="text-[10px] text-purple-400 font-mono font-bold">
                                 20% Weight • {analyticsSummary.warming_health_score.factors.dwell_differentiation.score} pts
@@ -3385,15 +3735,27 @@ export default function App() {
                         </span>
                       </div>
 
-                      <div className="p-3.5 rounded-xl bg-gray-900/40 border border-gray-800 flex flex-col">
-                        <span className="text-[11px] text-gray-400 font-medium">Niche Match Rate</span>
-                        <span className="text-xl font-bold text-cyan-400 mt-1">
-                          {analyticsSummary.lifetime.niche_match_rate_percent}%
-                        </span>
-                        <span className="text-[10px] text-gray-500 mt-1">
-                          {analyticsSummary.lifetime.total_niche_matched} / {analyticsSummary.lifetime.total_videos_watched} videos
-                        </span>
-                      </div>
+                      {(analyticsSummary.lifetime.total_search_videos ?? 0) > 0 ? (
+                        <div className="p-3.5 rounded-xl bg-gray-900/40 border border-gray-800 flex flex-col">
+                          <span className="text-[11px] text-gray-400 font-medium">Search-Seeded Ratio</span>
+                          <span className="text-xl font-bold text-cyan-400 mt-1">
+                            {analyticsSummary.lifetime.search_ratio_percent ?? 0}%
+                          </span>
+                          <span className="text-[10px] text-gray-500 mt-1">
+                            {analyticsSummary.lifetime.total_search_videos} Search • {analyticsSummary.lifetime.total_fyp_videos ?? 0} FYP
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="p-3.5 rounded-xl bg-gray-900/40 border border-gray-800 flex flex-col">
+                          <span className="text-[11px] text-gray-400 font-medium">Niche Match Rate</span>
+                          <span className="text-xl font-bold text-cyan-400 mt-1">
+                            {analyticsSummary.lifetime.niche_match_rate_percent}%
+                          </span>
+                          <span className="text-[10px] text-gray-500 mt-1">
+                            {analyticsSummary.lifetime.total_niche_matched} / {analyticsSummary.lifetime.total_videos_watched} videos
+                          </span>
+                        </div>
+                      )}
 
                       <div className="p-3.5 rounded-xl bg-gray-900/40 border border-gray-800 flex flex-col">
                         <span className="text-[11px] text-gray-400 font-medium">Engagements Total</span>
@@ -3405,44 +3767,62 @@ export default function App() {
                         </span>
                       </div>
 
-                      <div className="p-3.5 rounded-xl bg-gray-900/40 border border-gray-800 flex flex-col">
-                        <span className="text-[11px] text-gray-400 font-medium">Average Dwell Time</span>
-                        <span className="text-xl font-bold text-purple-400 mt-1">
-                          {analyticsSummary.lifetime.avg_niche_dwell_seconds}s
-                        </span>
-                        <span className="text-[10px] text-gray-500 mt-1">
-                          vs {analyticsSummary.lifetime.avg_generic_dwell_seconds}s generic FYP
-                        </span>
-                      </div>
+                      {(analyticsSummary.lifetime.avg_search_dwell_seconds ?? 0) > 0 ? (
+                        <div className="p-3.5 rounded-xl bg-gray-900/40 border border-gray-800 flex flex-col">
+                          <span className="text-[11px] text-gray-400 font-medium">Avg Search Dwell</span>
+                          <span className="text-xl font-bold text-purple-400 mt-1">
+                            {analyticsSummary.lifetime.avg_search_dwell_seconds}s
+                          </span>
+                          <span className="text-[10px] text-gray-500 mt-1">
+                            vs {analyticsSummary.lifetime.avg_fyp_dwell_seconds ?? 0}s FYP
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="p-3.5 rounded-xl bg-gray-900/40 border border-gray-800 flex flex-col">
+                          <span className="text-[11px] text-gray-400 font-medium">Average Dwell Time</span>
+                          <span className="text-xl font-bold text-purple-400 mt-1">
+                            {analyticsSummary.lifetime.avg_niche_dwell_seconds}s
+                          </span>
+                          <span className="text-[10px] text-gray-500 mt-1">
+                            vs {analyticsSummary.lifetime.avg_generic_dwell_seconds}s generic FYP
+                          </span>
+                        </div>
+                      )}
                     </div>
                   )}
 
-                  {/* Trends & Keyword Discovery Grid */}
+                  {/* Trends & Seed Term Coverage Grid */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {/* Recent Sessions Progression */}
                     <div className="p-4 rounded-xl bg-gray-900/40 border border-gray-800 flex flex-col">
                       <span className="text-xs font-semibold text-gray-200 flex items-center gap-1.5 mb-3">
-                        <TrendingUp className="w-3.5 h-3.5 text-cyan-400" /> FYP Niche Alignment Progression
+                        <TrendingUp className="w-3.5 h-3.5 text-cyan-400" /> Search Seeding & Session Share Progression
                       </span>
 
                       {analyticsTrends && analyticsTrends.session_progression.length > 0 ? (
                         <div className="space-y-2.5">
-                          {analyticsTrends.session_progression.slice(-6).map((s, idx) => (
-                            <div key={idx} className="flex items-center gap-3">
-                              <span className="text-[10px] text-gray-400 font-mono w-24 truncate">
-                                {s.session_id.replace('sess_', '')}
-                              </span>
-                              <div className="flex-1 h-3 bg-gray-800 rounded-full overflow-hidden flex">
-                                <div
-                                  className="h-full bg-gradient-to-r from-cyan-500 to-pink-500 rounded-full"
-                                  style={{ width: `${Math.round((s.niche_match_rate || 0) * 100)}%` }}
-                                />
+                          {analyticsTrends.session_progression.slice(-6).map((s, idx) => {
+                            const hasSearch = (s.search_videos_watched ?? 0) > 0;
+                            const pct = hasSearch && s.videos_watched > 0
+                              ? Math.round(((s.search_videos_watched ?? 0) / s.videos_watched) * 100)
+                              : Math.round((s.niche_match_rate || 0) * 100);
+                            return (
+                              <div key={idx} className="flex items-center gap-3">
+                                <span className="text-[10px] text-gray-400 font-mono w-24 truncate">
+                                  {s.session_id.replace('sess_', '')}
+                                </span>
+                                <div className="flex-1 h-3 bg-gray-800 rounded-full overflow-hidden flex">
+                                  <div
+                                    className="h-full bg-gradient-to-r from-cyan-500 to-blue-500 rounded-full"
+                                    style={{ width: `${Math.min(100, pct)}%` }}
+                                  />
+                                </div>
+                                <span className="text-[11px] font-mono text-cyan-300 w-16 text-right">
+                                  {pct}% {hasSearch ? 'Srch' : ''}
+                                </span>
                               </div>
-                              <span className="text-[11px] font-mono text-cyan-300 w-12 text-right">
-                                {Math.round((s.niche_match_rate || 0) * 100)}%
-                              </span>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       ) : (
                         <p className="text-[11px] text-gray-500 py-3 text-center">
@@ -3451,13 +3831,28 @@ export default function App() {
                       )}
                     </div>
 
-                    {/* Top Discovered Keywords */}
-                    <div className="p-4 rounded-xl bg-gray-900/40 border border-gray-800 flex flex-col">
-                      <span className="text-xs font-semibold text-gray-200 flex items-center gap-1.5 mb-3">
-                        <Tag className="w-3.5 h-3.5 text-pink-400" /> Most Frequent FYP Keywords & Hashtags
+                    {/* Top Search Seed Terms & Discovered Keywords */}
+                    <div className="p-4 rounded-xl bg-gray-900/40 border border-gray-800 flex flex-col gap-3">
+                      <span className="text-xs font-semibold text-gray-200 flex items-center gap-1.5">
+                        <Search className="w-3.5 h-3.5 text-cyan-400" /> Top Search Seed Terms
                       </span>
 
-                      {analyticsTrends && analyticsTrends.top_keywords.length > 0 ? (
+                      {(analyticsTrends?.top_seed_terms?.length || analyticsSummary?.top_seed_terms?.length) ? (
+                        <div className="flex flex-wrap gap-2">
+                          {(analyticsTrends?.top_seed_terms || analyticsSummary?.top_seed_terms || []).map((st, idx) => (
+                            <span
+                              key={idx}
+                              className="px-2.5 py-1 rounded-lg bg-cyan-500/10 border border-cyan-500/25 text-cyan-200 text-[11px] font-medium flex items-center gap-1.5"
+                              title={`${st.likes_count} likes • ${st.favorites_count} saves`}
+                            >
+                              <span>🔍 {st.seed_term}</span>
+                              <span className="px-1.5 py-0.2 bg-cyan-500/20 rounded text-[9px] font-mono text-cyan-100">
+                                {st.videos_watched}v · {st.avg_dwell_seconds}s
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                      ) : analyticsTrends && analyticsTrends.top_keywords.length > 0 ? (
                         <div className="flex flex-wrap gap-2">
                           {analyticsTrends.top_keywords.map((kw, idx) => (
                             <span
@@ -3473,7 +3868,7 @@ export default function App() {
                         </div>
                       ) : (
                         <p className="text-[11px] text-gray-500 py-3 text-center">
-                          Keywords identified via Apple Vision OCR will populate here.
+                          Search seed term stats will populate after your first Search-First sessions.
                         </p>
                       )}
                     </div>
@@ -3521,6 +3916,15 @@ export default function App() {
                                   )}
                                   <div>
                                     <div className="flex items-center gap-2">
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                                          sess.platform === 'instagram'
+                                            ? 'bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/30'
+                                            : 'bg-pink-500/15 text-pink-300 border-pink-500/30'
+                                        }`}
+                                      >
+                                        {sess.platform === 'instagram' ? 'IG' : 'TT'}
+                                      </span>
                                       <span className="font-mono font-bold text-gray-200 text-xs">
                                         {sess.session_id}
                                       </span>
@@ -3553,9 +3957,20 @@ export default function App() {
                                     <span>
                                       📱 <strong className="text-white">{sess.videos_watched}</strong> vids
                                     </span>
-                                    <span className="text-cyan-300">
-                                      🎯 {Math.round((sess.niche_match_rate || 0) * 100)}% niche
-                                    </span>
+                                    {(sess.search_videos_watched ?? 0) > 0 ? (
+                                      <span className="text-cyan-300">
+                                        🔍 {sess.search_videos_watched} search · {sess.fyp_videos_watched ?? 0} FYP
+                                      </span>
+                                    ) : (
+                                      <span className="text-cyan-300">
+                                        🎯 {Math.round((sess.niche_match_rate || 0) * 100)}% niche
+                                      </span>
+                                    )}
+                                    {sess.warming_stage && (
+                                      <span className="px-1.5 py-0.5 rounded bg-gray-800 text-gray-300 border border-gray-700 text-[9px] font-mono">
+                                        {sess.warming_stage.replace('stage_', 'S').replace('_seed', '').replace('_blend', '').replace('_maintain', '')}
+                                      </span>
+                                    )}
                                     <span>
                                       ❤️ {sess.likes_count} • ⭐ {sess.favorites_count} • 👤 {sess.follows_count}
                                     </span>
@@ -3586,7 +4001,7 @@ export default function App() {
                                           <tr className="border-b border-gray-800 text-gray-500">
                                             <th className="py-2 px-2.5 font-medium">#</th>
                                             <th className="py-2 px-2.5 font-medium">Time</th>
-                                            <th className="py-2 px-2.5 font-medium">Caption OCR Snippet</th>
+                                            <th className="py-2 px-2.5 font-medium">Context / Caption</th>
                                             <th className="py-2 px-2.5 font-medium">Matched Tags</th>
                                             <th className="py-2 px-2.5 font-medium">Dwell</th>
                                             <th className="py-2 px-2.5 font-medium">Actions Taken</th>
@@ -3659,13 +4074,17 @@ export default function App() {
                                                   <span className="px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-400 text-[9px] font-bold">
                                                     SPONSORED
                                                   </span>
+                                                ) : vid.source === 'search' ? (
+                                                  <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[9px] font-bold">
+                                                    SEARCH{vid.seed_term ? `: ${vid.seed_term}` : ''}
+                                                  </span>
                                                 ) : vid.is_niche ? (
-                                                  <span className="px-1.5 py-0.5 rounded bg-cyan-500/10 text-cyan-300 text-[9px] font-bold">
+                                                  <span className="px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-300 text-[9px] font-bold">
                                                     NICHE MATCH
                                                   </span>
                                                 ) : (
                                                   <span className="px-1.5 py-0.5 rounded bg-gray-800 text-gray-400 text-[9px]">
-                                                    GENERIC FYP
+                                                    FYP
                                                   </span>
                                                 )}
                                               </td>
@@ -3688,6 +4107,16 @@ export default function App() {
                     )}
                   </div>
                 </div>
+              )}
+
+              {/* Failure Screenshots & Diagnostic Reports Tab */}
+              {activeTab === 'failures' && (
+                <FailureReportsPanel
+                  selectedDeviceId={selectedDeviceId}
+                  selectedAccountId={selectedAccountId}
+                  refreshNonce={failureRefreshNonce}
+                  onSummaryChange={(s) => setUnresolvedFailuresCount(Number(s.unresolved || 0))}
+                />
               )}
             </div>
           </div>

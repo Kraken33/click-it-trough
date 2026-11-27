@@ -5,18 +5,21 @@ import time
 from typing import Any, Callable, List, Optional, Tuple
 from PIL import Image
 
+from ..platforms.base import normalize_platform
+from ..platforms.registry import get_driver
+
 logger = logging.getLogger(__name__)
 
 
 def normalize_handle(handle: str) -> str:
-    """Normalizes a TikTok @handle for case-insensitive OCR comparison."""
+    """Normalizes a social @handle for case-insensitive OCR comparison."""
     return re.sub(r"\s+", "", (handle or "").strip().lstrip("@")).lower()
 
 
 class AccountSwitcher:
     """
-    Automates TikTok's built-in Account Switcher on a physical iPhone using
-    Apple Vision OCR observations and biometric taps.
+    Automates built-in Account Switchers (TikTok or Instagram) on a physical iPhone
+    using Apple Vision OCR observations and biometric taps.
     """
 
     PROFILE_LABELS = {"profile", "profil", "профиль", "профіль"}
@@ -29,6 +32,8 @@ class AccountSwitcher:
         detector: Any = None,
         ensure_app_open_fn: Optional[Callable[[], bool]] = None,
         recover_to_feed_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
+        platform: str = "tiktok",
+        failure_reporter: Optional[Callable[..., Any]] = None,
     ):
         self.device_manager = device_manager
         self.gesture = gesture
@@ -36,6 +41,14 @@ class AccountSwitcher:
         self.detector = detector
         self.ensure_app_open_fn = ensure_app_open_fn
         self.recover_to_feed_fn = recover_to_feed_fn
+        self.platform = normalize_platform(platform)
+        self.driver = get_driver(self.platform)
+        self.failure_reporter = failure_reporter
+
+    def set_platform(self, platform: str) -> None:
+        """Switches active platform profile for account detection and navigation."""
+        self.platform = normalize_platform(platform)
+        self.driver = get_driver(self.platform)
 
     def _capture_fresh_screen(self) -> Optional[Image.Image]:
         if hasattr(self.device_manager, "_last_screenshot_ts"):
@@ -60,13 +73,7 @@ class AccountSwitcher:
         self, observations: List[Tuple[str, float, float, float, float]]
     ) -> Optional[str]:
         """Extracts the active @handle from pre-computed OCR observations of a Profile screen."""
-        for text, _cx, cy, _bw, _bh in observations:
-            if cy > 0.48:
-                continue
-            m = re.search(r"@([A-Za-z0-9_.]{2,32})", text)
-            if m:
-                return normalize_handle(m.group(1))
-        return None
+        return self.driver.detect_profile_handle(self, observations)
 
     def detect_current_handle(self, img: Image.Image) -> Optional[str]:
         """Extracts the active @handle from a Profile screen screenshot."""
@@ -75,12 +82,7 @@ class AccountSwitcher:
 
     def find_profile_tab(self, observations: List[Tuple[str, float, float, float, float]]) -> Tuple[float, float]:
         """Finds normalized (x, y) coordinates of the bottom-right Profile tab."""
-        for text, cx, cy, _bw, _bh in observations:
-            if cy >= 0.86 and cx >= 0.72:
-                cleaned = re.sub(r"[^a-zA-Zа-яА-ЯіїєІЇЄ]", "", text).lower()
-                if cleaned in self.PROFILE_LABELS:
-                    return float(cx), float(cy)
-        return 0.90, 0.94
+        return self.driver.find_profile_tab(self, observations)
 
     def find_account_in_sheet(
         self,
@@ -121,40 +123,31 @@ class AccountSwitcher:
         self,
         observations: List[Tuple[str, float, float, float, float]],
     ) -> Tuple[float, float]:
-        """Finds the top-center username dropdown button on the Profile screen."""
-        for text, cx, cy, _bw, _bh in observations:
-            if 0.04 <= cy <= 0.12 and 0.25 <= cx <= 0.75:
-                if len(text.strip()) >= 2:
-                    return float(cx), float(cy)
-        return 0.50, 0.075
+        """Finds the username dropdown button on the Profile screen."""
+        return self.driver.find_profile_dropdown(self, observations)
 
     def _return_to_fyp(self, w: int, h: int):
-        if self.recover_to_feed_fn:
-            try:
-                ok, _state = self.recover_to_feed_fn()
-                if ok:
-                    return
-            except Exception as e:
-                logger.debug(f"recover_to_feed_fn failed during account switch: {e}")
-        # Fallback: tap bottom-left Home tab
-        self._tap(0.10 * w, 0.94 * h)
-        time.sleep(0.8)
+        self.driver.return_to_feed_after_switch(self, w, h)
 
     def switch_to_account(self, target_handle: str, max_attempts: int = 2) -> Tuple[bool, str]:
         """
-        Switches TikTok to target_handle via Profile -> username dropdown -> switcher sheet.
+        Switches account via Profile -> username dropdown -> switcher sheet.
         Returns (success, message).
         """
         target = normalize_handle(target_handle)
+        platform_name = self.driver.profile.display_name
         if not target:
             return False, "Target account handle is empty"
 
+        last_screen = None
         for attempt in range(1, max_attempts + 1):
             if self.ensure_app_open_fn:
                 self.ensure_app_open_fn()
 
             w, h = self._sync_screen_size()
             screen = self._capture_fresh_screen()
+            if screen is not None:
+                last_screen = screen
             if not screen:
                 time.sleep(1.0)
                 continue
@@ -168,6 +161,8 @@ class AccountSwitcher:
                 self._tap(px * w, py * h)
                 time.sleep(1.4)
                 profile_screen = self._capture_fresh_screen()
+                if profile_screen is not None:
+                    last_screen = profile_screen
                 if not profile_screen:
                     continue
                 profile_obs = self.ocr.extract_observations(profile_screen) or []
@@ -176,11 +171,11 @@ class AccountSwitcher:
                 profile_obs = obs
 
             if current and current == target:
-                logger.info(f"Already signed into TikTok account @{target}")
+                logger.info(f"Already signed into {platform_name} account @{target}")
                 self._return_to_fyp(w, h)
                 return True, f"Already on @{target}"
 
-            # Step 2: Open Switch Account bottom sheet via top-center username dropdown
+            # Step 2: Open Switch Account bottom sheet via username dropdown
             dx, dy = self._find_profile_dropdown_coords(profile_obs)
             self._tap(dx * w, dy * h)
             time.sleep(1.2)
@@ -189,6 +184,8 @@ class AccountSwitcher:
             found_coords: Optional[Tuple[float, float]] = None
             for scroll_idx in range(3):
                 sheet_screen = self._capture_fresh_screen()
+                if sheet_screen is not None:
+                    last_screen = sheet_screen
                 if not sheet_screen:
                     break
                 sheet_obs = self.ocr.extract_observations(sheet_screen) or []
@@ -209,7 +206,7 @@ class AccountSwitcher:
                 self._tap(found_coords[0] * w, found_coords[1] * h)
                 time.sleep(3.5)
                 self._return_to_fyp(w, h)
-                logger.info(f"Successfully switched TikTok account to @{target}")
+                logger.info(f"Successfully switched {platform_name} account to @{target}")
                 return True, f"Switched to @{target}"
 
             # Dismiss switcher sheet safely before retrying or aborting
@@ -217,4 +214,22 @@ class AccountSwitcher:
             time.sleep(0.6)
             logger.warning(f"[Attempt {attempt}/{max_attempts}] Account @{target} not found in switcher sheet")
 
-        return False, f"Account @{target} not found in TikTok switcher"
+        if self.failure_reporter:
+            try:
+                self.failure_reporter(
+                    category="account_switch_failed",
+                    summary=f"Account @{target} not found in {platform_name} switcher after {max_attempts} attempt(s).",
+                    severity="error",
+                    component="account_switcher",
+                    step="find_account_in_sheet",
+                    screen_image=last_screen,
+                    context={
+                        "target_handle": target,
+                        "platform": self.platform,
+                        "max_attempts": max_attempts,
+                    },
+                )
+            except Exception as e:
+                logger.debug(f"AccountSwitcher failure report error: {e}")
+
+        return False, f"Account @{target} not found in {platform_name} switcher"

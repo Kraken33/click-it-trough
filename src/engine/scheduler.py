@@ -191,6 +191,7 @@ class DeviceScheduler:
                     candidates.append({
                         "account_id": acct["account_id"],
                         "account_handle": acct.get("handle") or acct.get("display_name") or acct["account_id"],
+                        "platform": acct.get("platform", "tiktok"),
                         "window": win_name,
                         "start_time": scheduled_start,
                         "window_end": window_end,
@@ -233,6 +234,7 @@ class DeviceScheduler:
                 {
                     "account_id": s["account_id"],
                     "account_handle": s["account_handle"],
+                    "platform": s.get("platform", "tiktok"),
                     "window": s["window"],
                     "start_time": s["start_time"].strftime("%H:%M"),
                     "duration_minutes": s["duration_minutes"],

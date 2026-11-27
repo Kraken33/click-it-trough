@@ -5,6 +5,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from ..bridge.wda_client import WDAClient
+from ..platforms.base import normalize_platform
+from ..platforms.registry import resolve_platform_coords
 
 
 class BiometricGestureEngine:
@@ -22,6 +24,8 @@ class BiometricGestureEngine:
         handedness: str = "right",
         curve_deviation_px: float = 24.0,
         jitter_intensity_px: float = 2.0,
+        platform: str = "tiktok",
+        platform_coords: Optional[Dict[str, Any]] = None,
     ):
         self.client = client
         self.screen_width = screen_width
@@ -29,6 +33,15 @@ class BiometricGestureEngine:
         self.handedness = handedness.lower()
         self.curve_deviation_px = curve_deviation_px
         self.jitter_intensity_px = jitter_intensity_px
+        self.platform = normalize_platform(platform)
+        self.coords = resolve_platform_coords(self.platform, platform_coords)
+
+    def set_platform(
+        self, platform: str, platform_coords: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Switches active platform coordinate geometry."""
+        self.platform = normalize_platform(platform)
+        self.coords = resolve_platform_coords(self.platform, platform_coords)
 
     def _generate_bezier_curve(
         self,
@@ -193,46 +206,117 @@ class BiometricGestureEngine:
         return self.client.double_tap(target_x, target_y, gap_ms=gap)
 
     def tap_heart_icon(self) -> bool:
-        """Taps the TikTok right-hand sidebar heart icon directly."""
+        """Taps the right-hand sidebar heart icon for the active platform."""
         w, h = self.screen_width, self.screen_height
-        # Right action sidebar heart icon is centered around ~92.5% width, ~56.4% height
-        heart_x = w * random.uniform(0.905, 0.945)
-        heart_y = h * random.uniform(0.552, 0.575)
+        heart_x = w * random.uniform(*self.coords.heart_x_range)
+        heart_y = h * random.uniform(*self.coords.heart_y_range)
         return self.client.tap(heart_x, heart_y, dwell_ms=random.randint(45, 75))
 
     def tap_bookmark_icon(self) -> bool:
-        """Taps the TikTok right-hand sidebar bookmark / favorite icon."""
+        """Taps the right-hand sidebar bookmark / favorite icon (or More '...' on IG Reels)."""
         w, h = self.screen_width, self.screen_height
-        # Bookmark icon is below comments, centered around ~92.5% width, ~71.6% height
-        bm_x = w * random.uniform(0.905, 0.945)
-        bm_y = h * random.uniform(0.705, 0.725)
+        bm_x = w * random.uniform(*self.coords.bookmark_x_range)
+        bm_y = h * random.uniform(*self.coords.bookmark_y_range)
         return self.client.tap(bm_x, bm_y, dwell_ms=random.randint(45, 75))
 
-    def tap_comments_icon(self) -> bool:
-        """Taps the TikTok comment icon to open comment drawer."""
+    def tap_more_icon(self) -> bool:
+        """Taps the right-hand sidebar '...' More options icon (used to open Save on Instagram Reels)."""
         w, h = self.screen_width, self.screen_height
-        # Comment icon is below heart, centered around ~92.5% width, ~63.9% height
-        comm_x = w * random.uniform(0.905, 0.945)
-        comm_y = h * random.uniform(0.628, 0.648)
+        mx = w * random.uniform(*self.coords.more_x_range)
+        my = h * random.uniform(*self.coords.more_y_range)
+        return self.client.tap(mx, my, dwell_ms=random.randint(45, 75))
+
+    def tap_comments_icon(self, x: Optional[float] = None, y: Optional[float] = None) -> bool:
+        """Taps the right-hand sidebar comment icon to open the comments sheet."""
+        w, h = self.screen_width, self.screen_height
+        if x is not None and y is not None:
+            if x > w or y > h:
+                scale = max(2.0, round(max(x / w, y / h)))
+                comm_x = (x / scale) + random.uniform(-2, 2)
+                comm_y = (y / scale) + random.uniform(-2, 2)
+            else:
+                comm_x = x + random.uniform(-2, 2)
+                comm_y = y + random.uniform(-2, 2)
+        else:
+            comm_x = w * random.uniform(*self.coords.comments_x_range)
+            comm_y = h * random.uniform(*self.coords.comments_y_range)
         return self.client.tap(comm_x, comm_y, dwell_ms=random.randint(45, 75))
 
-    def close_comments_drawer(self) -> bool:
-        """Closes the comment drawer by tapping top dimmed video backdrop or top-right X button."""
+    def tap_home_tab(self) -> bool:
+        """Taps the bottom-left Home tab."""
         w, h = self.screen_width, self.screen_height
-        if random.random() < 0.75:
-            # Tap top dimmed video area (0.40-0.60 w, 0.16-0.22 h) which universally dismisses
-            # the bottom sheet without touching any comments or keyboard inputs
-            tap_x = w * random.uniform(0.40, 0.60)
-            tap_y = h * random.uniform(0.16, 0.22)
+        tx, ty = self.coords.home_tab
+        return self.client.tap(w * (tx + random.uniform(-0.012, 0.012)), h * (ty + random.uniform(-0.006, 0.006)), dwell_ms=random.randint(45, 75))
+
+    def tap_explore_tab(self) -> bool:
+        """Taps the bottom-bar Search / Explore tab (Instagram)."""
+        w, h = self.screen_width, self.screen_height
+        tx, ty = self.coords.explore_tab
+        return self.client.tap(w * (tx + random.uniform(-0.012, 0.012)), h * (ty + random.uniform(-0.006, 0.006)), dwell_ms=random.randint(45, 75))
+
+    def tap_reels_tab(self) -> bool:
+        """Taps the bottom-bar Reels tab (Instagram)."""
+        w, h = self.screen_width, self.screen_height
+        tx, ty = self.coords.reels_tab
+        return self.client.tap(w * (tx + random.uniform(-0.012, 0.012)), h * (ty + random.uniform(-0.006, 0.006)), dwell_ms=random.randint(45, 75))
+
+    def tap_profile_tab(self) -> bool:
+        """Taps the bottom-right Profile tab."""
+        w, h = self.screen_width, self.screen_height
+        tx, ty = self.coords.profile_tab
+        return self.client.tap(w * (tx + random.uniform(-0.012, 0.012)), h * (ty + random.uniform(-0.006, 0.006)), dwell_ms=random.randint(45, 75))
+
+    def close_comments_drawer(self, use_x_button: bool = False) -> bool:
+        """Closes the comment drawer via dimmed upper video backdrop or exact header 'X' button."""
+        w, h = self.screen_width, self.screen_height
+        if use_x_button:
+            tap_x = w * random.uniform(*self.coords.comment_close_x_range)
+            tap_y = h * random.uniform(*self.coords.comment_close_y_range)
             return self.client.tap(tap_x, tap_y, dwell_ms=random.randint(45, 75))
-        else:
-            # Tap top-right 'X' button of comment drawer header (~92-95% width, ~33.8-35.0% height)
-            tap_x = w * random.uniform(0.925, 0.945)
-            tap_y = h * random.uniform(0.338, 0.350)
-            return self.client.tap(tap_x, tap_y, dwell_ms=random.randint(45, 75))
+        tap_x = w * random.uniform(*self.coords.comment_backdrop_x_range)
+        tap_y = h * random.uniform(*self.coords.comment_backdrop_y_range)
+        return self.client.tap(tap_x, tap_y, dwell_ms=random.randint(45, 75))
+
+    def swipe_down_dismiss_sheet(self) -> bool:
+        """Pulls downward from near the top handle of a bottom sheet (comments/share) to dismiss it."""
+        w, h = self.screen_width, self.screen_height
+        start_x = w * random.uniform(0.42, 0.58)
+        start_y = h * random.uniform(0.35, 0.40)
+        end_y = h * random.uniform(0.84, 0.90)
+        success = self.client.press_and_drag_with_velocity(
+            start_x,
+            start_y,
+            start_x + random.uniform(-6, 6),
+            end_y,
+            velocity=random.uniform(2200.0, 2800.0),
+            press_duration=0.02,
+            hold_duration=0.0,
+        )
+        if not success:
+            return self.client.swipe(direction="down", x=start_x, y=start_y, velocity=2400.0)
+        return True
+
+    def swipe_back_edge(self) -> bool:
+        """Performs native iOS left-edge swipe-right gesture to pop profile / search views."""
+        w, h = self.screen_width, self.screen_height
+        start_x = max(4.0, w * 0.015)
+        end_x = w * random.uniform(0.68, 0.78)
+        y = h * random.uniform(0.44, 0.52)
+        success = self.client.press_and_drag_with_velocity(
+            start_x,
+            y,
+            end_x,
+            y + random.uniform(-6, 6),
+            velocity=random.uniform(2000.0, 2600.0),
+            press_duration=0.01,
+            hold_duration=0.0,
+        )
+        if not success:
+            return self.client.swipe(direction="right", x=start_x, y=y, velocity=2200.0)
+        return True
 
     def tap_author_avatar(self, x: Optional[float] = None, y: Optional[float] = None) -> bool:
-        """Taps the creator's avatar on the right sidebar of the FYP feed to open their profile."""
+        """Taps the creator's avatar on the right sidebar of the video feed to open their profile."""
         w, h = self.screen_width, self.screen_height
         if x is not None and y is not None:
             if x > w or y > h:
@@ -243,13 +327,13 @@ class BiometricGestureEngine:
                 target_x = x + random.uniform(-2, 2)
                 target_y = y + random.uniform(-2, 2)
         else:
-            # Avatar default on right action bar (~91.5-93.5% w, ~44.5-47.5% h)
-            target_x = w * random.uniform(0.915, 0.935)
-            target_y = h * random.uniform(0.445, 0.475)
+            # Avatar default on right action bar (~91.2-93.5% w, ~41.8-44.2% h)
+            target_x = w * random.uniform(0.912, 0.935)
+            target_y = h * random.uniform(0.418, 0.442)
         return self.client.tap(target_x, target_y, dwell_ms=random.randint(45, 75))
 
     def tap_author_handle(self, x: Optional[float] = None, y: Optional[float] = None) -> bool:
-        """Taps the author's username (@handle) on the bottom-left of the FYP video to open profile."""
+        """Taps the author's username (@handle) on the bottom-left of the video to open profile."""
         w, h = self.screen_width, self.screen_height
         if x is not None and y is not None:
             if x > w or y > h:
@@ -260,8 +344,8 @@ class BiometricGestureEngine:
                 target_x = x + random.uniform(-4, 4)
                 target_y = y + random.uniform(-3, 3)
         else:
-            target_x = w * random.uniform(0.14, 0.28)
-            target_y = h * random.uniform(0.83, 0.86)
+            target_x = w * random.uniform(*self.coords.author_handle_x_range)
+            target_y = h * random.uniform(*self.coords.author_handle_y_range)
         return self.client.tap(target_x, target_y, dwell_ms=random.randint(45, 75))
 
     def swipe_to_profile(self) -> bool:
@@ -294,9 +378,8 @@ class BiometricGestureEngine:
     def tap_first_profile_video(self) -> bool:
         """Taps the first video thumbnail in the author profile's 3-column video grid."""
         w, h = self.screen_width, self.screen_height
-        # First video tile is at top-left of the profile grid (~15-22% w, ~50-55% h)
-        tile_x = w * random.uniform(0.15, 0.22)
-        tile_y = h * random.uniform(0.50, 0.55)
+        tile_x = w * random.uniform(*self.coords.profile_first_video_x_range)
+        tile_y = h * random.uniform(*self.coords.profile_first_video_y_range)
         return self.client.tap(tile_x, tile_y, dwell_ms=random.randint(50, 80))
 
     def tap_follow_button(self, x: Optional[float] = None, y: Optional[float] = None) -> bool:
@@ -308,16 +391,15 @@ class BiometricGestureEngine:
         if x is not None and y is not None:
             # If coordinates are in retina pixels (e.g. 2x or 3x image pixels), scale down to points
             if y > h * 0.48 or x > w:
-                scale = max(2.0, round(y / (h * 0.265)))
+                scale = max(2.0, round(max(x / w, y / h)))
                 target_x = (x / scale) + random.uniform(-4, 4)
                 target_y = (y / scale) + random.uniform(-3, 3)
             else:
                 target_x = x + random.uniform(-4, 4)
                 target_y = y + random.uniform(-3, 3)
         else:
-            # Standard author profile follow button location (left button in actions row: ~20-28% w, ~25.5-27.5% h)
-            target_x = w * random.uniform(0.20, 0.28)
-            target_y = h * random.uniform(0.255, 0.275)
+            target_x = w * random.uniform(*self.coords.follow_btn_x_range)
+            target_y = h * random.uniform(*self.coords.follow_btn_y_range)
         return self.client.tap(target_x, target_y, dwell_ms=random.randint(50, 85))
 
     def tap_at(self, x: float, y: float, dwell_ms: Optional[int] = None) -> bool:
@@ -327,10 +409,10 @@ class BiometricGestureEngine:
         return self.client.tap(jitter_x, jitter_y, dwell_ms=dwell_ms or random.randint(45, 75))
 
     def tap_profile_back(self) -> bool:
-        """Taps the top-left back chevron button on profile or video player to return to previous screen."""
+        """Taps the top-left back chevron '<' on profile, search results, or video player."""
         w, h = self.screen_width, self.screen_height
-        back_x = w * random.uniform(0.045, 0.075)
-        back_y = h * random.uniform(0.065, 0.082)
+        back_x = w * random.uniform(*self.coords.back_chevron_x_range)
+        back_y = h * random.uniform(*self.coords.back_chevron_y_range)
         return self.client.tap(back_x, back_y, dwell_ms=random.randint(45, 75))
 
 

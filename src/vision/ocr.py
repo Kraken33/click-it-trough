@@ -1,4 +1,5 @@
 from collections import OrderedDict
+import contextlib
 import io
 import logging
 import threading
@@ -17,10 +18,13 @@ class VisionOCR:
 
     MAX_OCR_WIDTH = 720
     CACHE_CAPACITY = 6
+    _VISION_LOCK = threading.Lock()
 
     def __init__(self, recognition_level: str = "accurate"):
         self.recognition_level = recognition_level
         self._has_vision = False
+        self._foundation = None
+        self._objc = None
         self._cache_lock = threading.Lock()
         self._obs_cache: OrderedDict[
             Tuple[int, Tuple[int, int], str],
@@ -31,12 +35,25 @@ class VisionOCR:
             import Quartz
             self._vision = Vision
             self._quartz = Quartz
+            try:
+                import Foundation
+                self._foundation = Foundation
+            except ImportError:
+                self._foundation = None
+            try:
+                import objc
+                self._objc = objc
+            except ImportError:
+                self._objc = None
             self._has_vision = True
         except ImportError:
             logger.warning("Apple Vision framework not available. OCR will run in fallback mode.")
 
     def _build_request(self):
         request = self._vision.VNRecognizeTextRequest.alloc().init()
+        if hasattr(request, "setUsesCPUOnly_"):
+            # Avoid macOS ANE/Metal XPC semaphore deadlocks when invoked from background threads
+            request.setUsesCPUOnly_(True)
         if self.recognition_level == "fast":
             request.setRecognitionLevel_(self._vision.VNRequestTextRecognitionLevelFast)
             request.setUsesLanguageCorrection_(False)
@@ -48,6 +65,12 @@ class VisionOCR:
             if hasattr(request, "setRecognitionLanguages_"):
                 request.setRecognitionLanguages_(["en-US", "ru-RU", "uk-UA", "de-DE", "fr-FR", "es-ES"])
         return request
+
+    def _make_data_provider(self, img_data: bytes):
+        if self._foundation is not None and hasattr(self._quartz, "CGDataProviderCreateWithCFData"):
+            ns_data = self._foundation.NSData.dataWithBytes_length_(img_data, len(img_data))
+            return self._quartz.CGDataProviderCreateWithCFData(ns_data)
+        return self._quartz.CGDataProviderCreateWithData(None, img_data, len(img_data), None)
 
     def _prepare_cgimage(self, image: Image.Image):
         """Downscales wide screenshots to <= 720px and encodes as JPEG for fast Vision ingestion."""
@@ -64,7 +87,7 @@ class VisionOCR:
             buf = io.BytesIO()
             target.save(buf, format="JPEG", quality=88)
             img_data = buf.getvalue()
-            dp = self._quartz.CGDataProviderCreateWithData(None, img_data, len(img_data), None)
+            dp = self._make_data_provider(img_data)
             cg_image = self._quartz.CGImageCreateWithJPEGDataProvider(
                 dp, None, False, self._quartz.kCGRenderingIntentDefault
             )
@@ -74,10 +97,42 @@ class VisionOCR:
         buf = io.BytesIO()
         target.save(buf, format="PNG")
         img_data = buf.getvalue()
-        dp = self._quartz.CGDataProviderCreateWithData(None, img_data, len(img_data), None)
+        dp = self._make_data_provider(img_data)
         return self._quartz.CGImageCreateWithPNGDataProvider(
             dp, None, False, self._quartz.kCGRenderingIntentDefault
         )
+
+    def _autorelease_ctx(self):
+        if self._objc is not None and hasattr(self._objc, "autorelease_pool"):
+            return self._objc.autorelease_pool()
+        return contextlib.nullcontext()
+
+    def _run_vision_observations(self, image: Image.Image) -> List[Tuple[str, float, float, float, float]]:
+        """Serialized, autorelease-pooled Vision OCR call returning pure Python observation tuples."""
+        with self._VISION_LOCK:
+            with self._autorelease_ctx():
+                cg_image = self._prepare_cgimage(image)
+                if not cg_image:
+                    return []
+
+                request = self._build_request()
+                handler = self._vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg_image, None)
+                success, error = handler.performRequests_error_([request], None)
+                if not success:
+                    logger.debug(f"Vision OCR request failed: {error}")
+                    return []
+
+                observations: List[Tuple[str, float, float, float, float]] = []
+                for obs in (request.results() or []):
+                    top = obs.topCandidates_(1)
+                    if top and len(top) > 0:
+                        text = str(top[0].string()).strip()
+                        bb = obs.boundingBox()
+                        top_y = 1.0 - (bb.origin.y + bb.size.height)
+                        cx = float(bb.origin.x + bb.size.width / 2.0)
+                        cy = float(top_y + bb.size.height / 2.0)
+                        observations.append((text, cx, cy, float(bb.size.width), float(bb.size.height)))
+                return observations
 
     def _get_cached_observations(self, image: Image.Image) -> Optional[List[Tuple[str, float, float, float, float]]]:
         key = (id(image), image.size, self.recognition_level)
@@ -112,29 +167,8 @@ class VisionOCR:
 
         target_img = image.crop(crop_box)
         try:
-            cg_image = self._prepare_cgimage(target_img)
-            if not cg_image:
-                return ""
-
-            request = self._build_request()
-            handler = self._vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg_image, None)
-            success, error = handler.performRequests_error_([request], None)
-
-            if not success:
-                logger.debug(f"Vision OCR request failed: {error}")
-                return ""
-
-            results = request.results()
-            if not results:
-                return ""
-
-            lines: List[str] = []
-            for observation in results:
-                top_candidate = observation.topCandidates_(1)
-                if top_candidate and len(top_candidate) > 0:
-                    lines.append(top_candidate[0].string())
-
-            return " ".join(lines)
+            obs = self._run_vision_observations(target_img)
+            return " ".join(t for t, *_ in obs)
         except Exception as e:
             logger.debug(f"Error during Vision OCR extraction: {e}")
             return ""
@@ -152,27 +186,7 @@ class VisionOCR:
             return cached
 
         try:
-            cg_image = self._prepare_cgimage(image)
-            if not cg_image:
-                return []
-
-            request = self._build_request()
-            handler = self._vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg_image, None)
-            success, error = handler.performRequests_error_([request], None)
-            if not success:
-                return []
-
-            observations: List[Tuple[str, float, float, float, float]] = []
-            for obs in (request.results() or []):
-                top = obs.topCandidates_(1)
-                if top and len(top) > 0:
-                    text = top[0].string().strip()
-                    bb = obs.boundingBox()
-                    top_y = 1.0 - (bb.origin.y + bb.size.height)
-                    cx = float(bb.origin.x + bb.size.width / 2.0)
-                    cy = float(top_y + bb.size.height / 2.0)
-                    observations.append((text, cx, cy, float(bb.size.width), float(bb.size.height)))
-
+            observations = self._run_vision_observations(image)
             self._store_cached_observations(image, observations)
             return observations
         except Exception as e:
