@@ -1133,6 +1133,20 @@ class TestInstagramSearchAndAccountSwitcher(unittest.TestCase):
         self.assertIn("second_ig_acct", msg)
         recover_fn.assert_called_once()
 
+        # Starting on Instagram Home page ('For you' / 'Your story') must tap Profile tab first
+        gesture.tap_at.reset_mock()
+        ocr.extract_observations.side_effect = [
+            [("For you", 0.18, 0.075, 0.18, 0.03), ("Your story", 0.14, 0.18, 0.18, 0.02)],  # Home page
+            [("first_ig_acct", 0.24, 0.075, 0.24, 0.03), ("Edit profile", 0.28, 0.34, 0.22, 0.03)],  # Profile
+            [("first_ig_acct", 0.30, 0.60, 0.30, 0.04), ("second_ig_acct", 0.30, 0.72, 0.30, 0.04)],  # Sheet
+        ]
+        ok_home, _ = switcher.switch_to_account("second_ig_acct")
+        self.assertTrue(ok_home)
+        # First tap must be the bottom-right Profile tab (~0.90*w, ~0.935*h), NOT top-left 'For you'
+        first_tap_x, first_tap_y = gesture.tap_at.call_args_list[0].args
+        self.assertAlmostEqual(first_tap_x / 393.0, 0.90, delta=0.03)
+        self.assertAlmostEqual(first_tap_y / 852.0, 0.935, delta=0.03)
+
 
 class TestMultiPlatformDBSchedulerAndWebAPI(unittest.TestCase):
     def setUp(self):
@@ -1607,6 +1621,122 @@ class TestMultiPlatformDBSchedulerAndWebAPI(unittest.TestCase):
             changed, _ = runner.swipe_next_video_verified(max_retries=1)
         self.assertTrue(changed)
         runner.recover_to_feed.assert_called_once()
+
+    def test_step_1_open_search_recovers_from_ad_page_and_reels_ad_not_search_video(self):
+        """
+        Regression for fail_20261128_123658_540ec1:
+        1. A Reels-tab Ad (no 'Reels | Friends' header, visible 5-tab Reels bottom nav) must NOT
+           be classified as 'search_video' (which would make Step 1 tap top-left and click the ad).
+        2. If Step 1 still lands on 'ad_page' (e.g. paypal.com in-app browser), attempt 2 closes
+           the browser and taps Explore instead of blindly tapping Explore on the webpage.
+        3. Visual verifier must not classify a white webpage with text gutters as 'keyboard'.
+        """
+        from src.platforms.instagram.driver import InstagramDriver
+        from src.platforms.instagram.visual_signatures import build_instagram_visual_verifier
+
+        # 1) Reels-tab Ad with visible 5-tab Reels bottom bar -> NOT search_video
+        img = Image.new("RGB", (414, 896), (20, 20, 20))
+        ad_obs = [
+            ("Learn more >", 0.18, 0.74, 0.24, 0.02),
+            ("paypalde Follow", 0.30, 0.80, 0.35, 0.02),
+            ("3.129", 0.92, 0.70, 0.08, 0.02),
+            ("45", 0.92, 0.78, 0.05, 0.02),
+            ("Ad", 0.92, 0.87, 0.05, 0.02),
+        ]
+
+        class _LocalOCR:
+            def extract_text(self, _im):
+                return "Learn more paypalde Follow 3.129 45 Ad"
+
+            def extract_header_text(self, _im):
+                return ""
+
+            def extract_observations(self, _im):
+                return ad_obs
+
+        det = InstagramScreenDetector(_LocalOCR())
+        with patch.object(det, "_has_reels_bottom_nav", return_value=True):
+            is_sv, _ = det.is_search_video_open(img)
+            self.assertFalse(is_sv)
+            st, _ = det.detect_screen_state(img)
+            self.assertEqual(st, "feed")
+
+        # 2) Step 1 closes ad_page on attempt 2 and opens Explore cleanly
+        driver = InstagramDriver()
+        client = MagicMock()
+        gesture = MagicMock()
+        gesture.screen_width = 414
+        gesture.screen_height = 896
+        dm = MagicMock()
+        dm.get_screen.return_value = img
+
+        stage = {"s": "feed"}
+        taps = []
+
+        def _client_tap(x, y, **kwargs):
+            taps.append((x, y))
+            if stage["s"] == "ad_page" and x < 80 and y < 120:
+                stage["s"] = "feed"
+            return True
+
+        def _tap_explore():
+            if stage["s"] == "feed":
+                if not any(t[0] < 80 and t[1] < 120 for t in taps):
+                    # First Explore tap simulates ad opening
+                    stage["s"] = "ad_page"
+                else:
+                    stage["s"] = "search"
+            return True
+
+        client.tap.side_effect = _client_tap
+        gesture.tap_explore_tab.side_effect = _tap_explore
+
+        det_mock = MagicMock()
+        det_mock.is_homescreen_open.return_value = (False, [])
+        det_mock.is_instagram_open.return_value = (True, ["ig_open"])
+        det_mock.is_search_results_open.return_value = (False, [])
+        det_mock.find_button_coordinate.return_value = None
+        det_mock.detect_screen_state.side_effect = lambda _im: (stage["s"], [stage["s"]])
+        det_mock.is_search_page_open.side_effect = lambda _im: (stage["s"] == "search", ["explore"] if stage["s"] == "search" else [])
+
+        # Stop immediately after Step 1 succeeds (at start of Step 2)
+        step1_done = {"ok": False}
+
+        def _stop_after_step1():
+            if stage["s"] == "search" and step1_done["ok"]:
+                return True
+            return False
+
+        def _on_progress(msg):
+            if "verified open" in msg:
+                step1_done["ok"] = True
+
+        with patch("src.platforms.instagram.driver.time.sleep", return_value=None):
+            driver.perform_search_seeding(
+                trainer=None,
+                client=client,
+                gesture=gesture,
+                term="AI agents",
+                videos_to_watch=1,
+                on_progress=_on_progress,
+                stop_checker=_stop_after_step1,
+                device_manager=dm,
+                detector=det_mock,
+            )
+
+        self.assertTrue(step1_done["ok"], "Step 1 should close ad_page and confirm Explore/Search")
+        self.assertTrue(any(x < 80 and y < 120 for x, y in taps), f"Expected top-left ad_page close tap, got {taps}")
+
+        # 3) Visual verifier: white webpage with dark text rows must NOT classify as 'keyboard'
+        from PIL import ImageDraw
+
+        white_page = Image.new("RGB", (414, 896), (255, 255, 255))
+        draw = ImageDraw.Draw(white_page)
+        for row_y in range(600, 850, 26):
+            draw.rectangle([30, row_y, 350, row_y + 10], fill=(20, 20, 20))
+        vis = build_instagram_visual_verifier()
+        vres = vis.classify(white_page)
+        self.assertNotEqual(vres.state, "keyboard")
 
 
 if __name__ == "__main__":

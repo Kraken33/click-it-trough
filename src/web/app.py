@@ -210,8 +210,11 @@ def create_app(
                 rn.gesture.client = dm.client
                 size = dm.client.get_window_size()
                 if size and len(size) == 2:
-                    rn.gesture.screen_width = size[0]
-                    rn.gesture.screen_height = size[1]
+                    sw, sh = size[0], size[1]
+                    if sw > sh > 0:
+                        sw, sh = sh, sw
+                    rn.gesture.screen_width = sw
+                    rn.gesture.screen_height = sh
         except Exception as e:
             logger.debug(f"Device WDA sync note: {e}")
 
@@ -220,6 +223,8 @@ def create_app(
         if img:
             thumb = img.copy()
             thumb.thumbnail((360, 780))
+            if thumb.mode != "RGB":
+                thumb = thumb.convert("RGB")
             buf = io.BytesIO()
             thumb.save(buf, format="JPEG", quality=75)
             b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
@@ -328,13 +333,38 @@ def create_app(
         recovered, state = worker.runner.recover_to_feed()
         return {"status": "ok" if recovered else "failed", "recovered": recovered, "state": state}
 
+    def _resolve_account_seed_context(acct: Optional[Dict[str, Any]]) -> tuple[Optional[Dict[str, Any]], str]:
+        if not acct:
+            return None, "global"
+        cur_db = getattr(app.state, "db", db)
+        sp_id = str(acct.get("seed_profile_id") or "").strip()
+        if sp_id and hasattr(cur_db, "get_seed_profile"):
+            profile = cur_db.get_seed_profile(sp_id)
+            if isinstance(profile, dict):
+                return profile, "profile"
+        ov = acct.get("config_overrides") or {}
+        if isinstance(ov, dict) and isinstance(ov.get("niche"), dict) and "seed_terms" in ov["niche"]:
+            return None, "custom"
+        return None, "global"
+
     def _exec_trigger_search(worker: DeviceWorker, term: Optional[str] = None, videos_to_watch: Optional[int] = None):
         query = term
         if not query:
             seed_terms = worker.runner.config.get("niche", {}).get("seed_terms", [])
-            if not seed_terms:
-                seed_terms = app.state.config.get("niche", {}).get("seed_terms", [])
-            query = seed_terms[0] if seed_terms else "technology"
+            cur_aid = getattr(worker.runner, "account_id", "")
+            acct = db.get_account(cur_aid) if cur_aid and cur_aid != "default" else None
+            linked_profile, _ = _resolve_account_seed_context(acct)
+            if linked_profile is not None:
+                if not seed_terms:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Assigned seed profile '{linked_profile['name']}' has no search seed terms",
+                    )
+                query = seed_terms[0]
+            else:
+                if not seed_terms:
+                    seed_terms = app.state.config.get("niche", {}).get("seed_terms", [])
+                query = seed_terms[0] if seed_terms else "technology"
 
         def _worker():
             try:
@@ -378,6 +408,130 @@ def create_app(
             "caption": caption,
             "full_text": full_text[:400],
             "image": f"data:image/jpeg;base64,{img_b64}",
+        }
+
+    def _exec_touch(worker: DeviceWorker, payload: Dict[str, Any]):
+        state = str(getattr(getattr(worker.runner, "stats", None), "state", "IDLE") or "IDLE").upper()
+        if state == "RUNNING":
+            raise HTTPException(
+                status_code=409,
+                detail="Pause or stop the active session before interacting with the screen directly.",
+            )
+        _sync_worker_wda(worker)
+        action = str(payload.get("action") or "tap").strip().lower()
+        wda = worker.device_manager.wda
+        screen_w, screen_h = wda.get_window_size()
+        if not screen_w or not screen_h:
+            screen_w = int(worker.runner.config.get("device", {}).get("screen_width", 393))
+            screen_h = int(worker.runner.config.get("device", {}).get("screen_height", 852))
+
+        if action == "swipe":
+            fx = max(0.0, min(1.0, float(payload.get("from_x", 0.5)))) * screen_w
+            fy = max(0.0, min(1.0, float(payload.get("from_y", 0.7)))) * screen_h
+            tx = max(0.0, min(1.0, float(payload.get("to_x", 0.5)))) * screen_w
+            ty = max(0.0, min(1.0, float(payload.get("to_y", 0.3)))) * screen_h
+            dur = max(0.08, min(1.5, float(payload.get("duration_sec", 0.28))))
+            ok = wda.drag_from_to(fx, fy, tx, ty, duration_sec=dur)
+        else:
+            nx = max(0.0, min(1.0, float(payload.get("x", 0.5)))) * screen_w
+            ny = max(0.0, min(1.0, float(payload.get("y", 0.5)))) * screen_h
+            ok = wda.tap(nx, ny)
+
+        time.sleep(0.35)
+        image_b64 = None
+        try:
+            img = worker.device_manager.get_screen()
+            if img is not None:
+                buf = io.BytesIO()
+                rgb_img = img.convert("RGB") if img.mode != "RGB" else img
+                rgb_img.save(buf, format="JPEG", quality=70)
+                image_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+        except Exception:
+            pass
+
+        return {
+            "status": "ok" if ok else "failed",
+            "ok": bool(ok),
+            "action": action,
+            "image": image_b64,
+        }
+
+    # ------------------------------------------------------------------
+    # System Diagnostics (Onboarding & Connection Doctor)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/system/doctor")
+    def system_doctor():
+        import shutil
+        import sys
+
+        checks: List[Dict[str, Any]] = []
+        is_mac = sys.platform == "darwin"
+        checks.append({
+            "id": "macos",
+            "label": "macOS Host",
+            "status": "ok" if is_mac else "warn",
+            "detail": f"{sys.platform} · Python {sys.version.split()[0]}",
+        })
+
+        xcode_path = shutil.which("xcodebuild")
+        checks.append({
+            "id": "xcode",
+            "label": "Xcode Command Line Tools",
+            "status": "ok" if xcode_path else "error",
+            "detail": xcode_path or "Install Xcode or run xcode-select --install",
+        })
+
+        try:
+            from src.vision.ocr import VisionOCR
+            ocr = VisionOCR()
+            has_vision = bool(getattr(ocr, "_has_vision", False))
+            checks.append({
+                "id": "vision_ocr",
+                "label": "Apple Vision OCR",
+                "status": "ok" if has_vision else "warn",
+                "detail": "Hardware-accelerated" if has_vision else "Fallback mode active",
+            })
+        except Exception as e:
+            checks.append({
+                "id": "vision_ocr",
+                "label": "Apple Vision OCR",
+                "status": "warn",
+                "detail": str(e),
+            })
+
+        devices_list = fleet_manager.get_devices_enriched()
+        real_devices = [d for d in devices_list if d.get("device_id") != "default"]
+        usb_connected = [d for d in real_devices if d.get("usb_connected") or d.get("wda_alive")]
+        wda_online = [d for d in devices_list if d.get("wda_alive")]
+
+        checks.append({
+            "id": "usb_device",
+            "label": "iPhone USB Connection",
+            "status": "ok" if (usb_connected or wda_online) else "warn",
+            "detail": (
+                f"{len(usb_connected or wda_online)} iPhone(s) detected"
+                if (usb_connected or wda_online)
+                else "Plug in your iPhone via USB, unlock it, and tap Trust"
+            ),
+        })
+
+        checks.append({
+            "id": "bridge",
+            "label": "Phone Bridge (WDA)",
+            "status": "ok" if wda_online else "warn",
+            "detail": (
+                f"Online on {len(wda_online)} device(s)"
+                if wda_online
+                else "Bridge offline — click Launch Bridge to start"
+            ),
+        })
+
+        overall_ready = bool(wda_online) and bool(xcode_path)
+        return {
+            "overall_ready": overall_ready,
+            "checks": checks,
+            "devices": devices_list,
         }
 
     # ------------------------------------------------------------------
@@ -482,9 +636,13 @@ def create_app(
         if not db.get_device(device_id):
             raise HTTPException(status_code=404, detail="Device not found")
         accounts = db.get_accounts(device_id)
+        sp_map = {sp["profile_id"]: sp for sp in db.get_seed_profiles()}
         for acct in accounts:
             acct["today_usage"] = db.get_today_usage(account_id=acct["account_id"])
             acct["warming_stage"] = _resolve_account_stage(acct["account_id"])
+            sp_obj = sp_map.get(str(acct.get("seed_profile_id") or ""))
+            acct["seed_profile_name"] = sp_obj["name"] if sp_obj else ""
+            acct["seed_profile_seed_count"] = len(sp_obj.get("seed_terms") or []) if sp_obj else 0
         return {"accounts": accounts}
 
     @app.post("/api/devices/{device_id}/accounts")
@@ -497,13 +655,20 @@ def create_app(
 
         platform = normalize_platform(payload.get("platform") or "tiktok")
         overrides = payload.get("config_overrides")
+        seed_profile_id = str(payload.get("seed_profile_id") or "").strip()
         clone_from_id = payload.get("clone_from_account_id")
-        if clone_from_id and overrides is None:
+        if clone_from_id:
             src_acct = db.get_account(str(clone_from_id))
             if src_acct:
-                overrides = src_acct.get("config_overrides", {})
+                if overrides is None:
+                    overrides = src_acct.get("config_overrides", {})
                 if not payload.get("platform"):
                     platform = normalize_platform(src_acct.get("platform"))
+                if not seed_profile_id and "seed_profile_id" not in payload:
+                    seed_profile_id = str(src_acct.get("seed_profile_id") or "").strip()
+
+        if seed_profile_id and not db.get_seed_profile(seed_profile_id):
+            raise HTTPException(status_code=404, detail="Seed profile not found")
 
         acct = db.create_account(
             device_id=device_id,
@@ -512,6 +677,7 @@ def create_app(
             config_overrides=overrides if isinstance(overrides, dict) else {},
             enabled=bool(payload.get("enabled", True)),
             platform=platform,
+            seed_profile_id=seed_profile_id,
         )
         worker = fleet_manager.ensure_worker(device_id)
         worker.scheduler.invalidate_plan()
@@ -519,19 +685,24 @@ def create_app(
 
     @app.put("/api/accounts/{account_id}")
     def update_account_route(account_id: str, payload: Dict[str, Any]):
+        sp_id = payload.get("seed_profile_id")
+        if sp_id is not None:
+            sp_id = str(sp_id).strip()
+            if sp_id and not db.get_seed_profile(sp_id):
+                raise HTTPException(status_code=404, detail="Seed profile not found")
         updated = db.update_account(
             account_id,
             handle=payload.get("handle"),
             display_name=payload.get("display_name"),
             platform=payload.get("platform"),
+            seed_profile_id=sp_id,
             config_overrides=payload.get("config_overrides"),
             enabled=payload.get("enabled"),
             sort_order=payload.get("sort_order"),
         )
         if not updated:
             raise HTTPException(status_code=404, detail="Account not found")
-        worker = fleet_manager.ensure_worker(updated["device_id"])
-        worker.scheduler.invalidate_plan()
+        fleet_manager.refresh_workers_for_accounts([account_id])
         return {"status": "ok", "account": updated}
 
     @app.delete("/api/accounts/{account_id}")
@@ -550,10 +721,13 @@ def create_app(
         if not acct:
             raise HTTPException(status_code=404, detail="Account not found")
         eff = fleet_manager.get_effective_config(account_id)
+        linked_profile, seed_source = _resolve_account_seed_context(acct)
         return {
             "account": acct,
             "config": eff,
             "overrides": acct.get("config_overrides", {}),
+            "seed_profile": linked_profile,
+            "seed_source": seed_source,
             "warming_stage": _resolve_account_stage(account_id),
         }
 
@@ -563,12 +737,25 @@ def create_app(
         if not acct:
             raise HTTPException(status_code=404, detail="Account not found")
 
+        linked_profile, _ = _resolve_account_seed_context(acct)
+
         if payload.get("reset"):
             new_overrides: Dict[str, Any] = {}
         else:
             existing_overrides = dict(acct.get("config_overrides") or {})
             body_update = {k: v for k, v in payload.items() if k != "reset"}
+            if linked_profile is not None and isinstance(body_update.get("niche"), dict):
+                niche_copy = dict(body_update["niche"])
+                niche_copy.pop("seed_terms", None)
+                body_update["niche"] = niche_copy
             new_overrides = deep_merge(existing_overrides, body_update)
+            if (
+                isinstance(body_update.get("scheduler"), dict)
+                and "windows" in body_update["scheduler"]
+                and isinstance(body_update["scheduler"]["windows"], dict)
+            ):
+                new_overrides.setdefault("scheduler", {})
+                new_overrides["scheduler"]["windows"] = dict(body_update["scheduler"]["windows"])
 
         updated = db.update_account(account_id, config_overrides=new_overrides)
         eff = fleet_manager.get_effective_config(account_id)
@@ -576,12 +763,153 @@ def create_app(
         if worker.runner.account_id == account_id:
             worker.runner.update_config(eff)
         worker.scheduler.invalidate_plan()
+        linked_profile, seed_source = _resolve_account_seed_context(updated)
         return {
             "status": "ok",
             "account": updated,
             "config": eff,
             "overrides": new_overrides,
+            "seed_profile": linked_profile,
+            "seed_source": seed_source,
             "warming_stage": _resolve_account_stage(account_id),
+        }
+
+    @app.post("/api/accounts/{account_id}/seed-profile")
+    def set_account_seed_profile(account_id: str, payload: Dict[str, Any] = Body(default_factory=dict)):
+        acct = db.get_account(account_id)
+        if not acct:
+            raise HTTPException(status_code=404, detail="Account not found")
+
+        target_sp_id = str(payload.get("seed_profile_id") or "").strip()
+        mode = str(payload.get("mode") or "").strip().lower()
+
+        if target_sp_id:
+            if not db.get_seed_profile(target_sp_id):
+                raise HTTPException(status_code=404, detail="Seed profile not found")
+            updated = db.update_account(account_id, seed_profile_id=target_sp_id)
+        else:
+            overrides = dict(acct.get("config_overrides") or {})
+            niche_ov = dict(overrides.get("niche") or {}) if isinstance(overrides.get("niche"), dict) else {}
+            if mode == "detach_keep":
+                current_eff = fleet_manager.get_effective_config(account_id)
+                niche_ov["seed_terms"] = list((current_eff.get("niche") or {}).get("seed_terms") or [])
+                overrides["niche"] = niche_ov
+                updated = db.update_account(account_id, seed_profile_id="", config_overrides=overrides)
+            elif mode == "use_global":
+                niche_ov.pop("seed_terms", None)
+                if niche_ov:
+                    overrides["niche"] = niche_ov
+                else:
+                    overrides.pop("niche", None)
+                updated = db.update_account(account_id, seed_profile_id="", config_overrides=overrides)
+            else:
+                updated = db.update_account(account_id, seed_profile_id="")
+
+        fleet_manager.refresh_workers_for_accounts([account_id])
+        eff = fleet_manager.get_effective_config(account_id)
+        linked_profile, seed_source = _resolve_account_seed_context(updated)
+        return {
+            "status": "ok",
+            "account": updated,
+            "config": eff,
+            "overrides": (updated or {}).get("config_overrides", {}),
+            "seed_profile": linked_profile,
+            "seed_source": seed_source,
+            "warming_stage": _resolve_account_stage(account_id),
+        }
+
+    # ------------------------------------------------------------------
+    # Seed Search Profiles Endpoints
+    # ------------------------------------------------------------------
+
+    @app.get("/api/seed-profiles")
+    def list_seed_profiles():
+        return {"profiles": db.get_seed_profiles()}
+
+    @app.post("/api/seed-profiles")
+    def create_seed_profile(payload: Dict[str, Any]):
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="name is required")
+        description = str(payload.get("description") or "").strip()
+        seed_terms = payload.get("seed_terms")
+        dup_id = str(payload.get("duplicate_from_profile_id") or "").strip()
+
+        if seed_terms is None:
+            if dup_id:
+                src = db.get_seed_profile(dup_id)
+                if not src:
+                    raise HTTPException(status_code=404, detail="Source seed profile not found")
+                seed_terms = list(src.get("seed_terms") or [])
+                if not description:
+                    description = str(src.get("description") or "")
+            elif payload.get("import_global_seeds"):
+                seed_terms = list((app.state.config.get("niche") or {}).get("seed_terms") or [])
+            else:
+                seed_terms = []
+
+        if not isinstance(seed_terms, list):
+            raise HTTPException(status_code=400, detail="seed_terms must be a list of strings")
+
+        created = db.create_seed_profile(
+            name=name,
+            seed_terms=seed_terms,
+            description=description,
+        )
+        return {"status": "ok", "profile": created}
+
+    @app.get("/api/seed-profiles/{profile_id}")
+    def get_seed_profile_route(profile_id: str):
+        profile = db.get_seed_profile(profile_id)
+        if not profile:
+            raise HTTPException(status_code=404, detail="Seed profile not found")
+        return {"profile": profile}
+
+    @app.put("/api/seed-profiles/{profile_id}")
+    def update_seed_profile_route(profile_id: str, payload: Dict[str, Any]):
+        existing = db.get_seed_profile(profile_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Seed profile not found")
+        if "seed_terms" in payload and payload["seed_terms"] is not None and not isinstance(payload["seed_terms"], list):
+            raise HTTPException(status_code=400, detail="seed_terms must be a list of strings")
+        try:
+            updated = db.update_seed_profile(
+                profile_id,
+                name=payload.get("name"),
+                description=payload.get("description"),
+                seed_terms=payload.get("seed_terms"),
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if not updated:
+            raise HTTPException(status_code=404, detail="Seed profile not found")
+        fleet_manager.refresh_workers_for_accounts(updated.get("assigned_account_ids") or [])
+        return {"status": "ok", "profile": updated}
+
+    @app.delete("/api/seed-profiles/{profile_id}")
+    def delete_seed_profile_route(profile_id: str, keep_seeds: bool = False):
+        deleted, affected = db.delete_seed_profile(profile_id, keep_seeds_on_accounts=keep_seeds)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Seed profile not found")
+        fleet_manager.refresh_workers_for_accounts(affected)
+        return {"status": "ok", "deleted": profile_id, "affected_account_ids": affected}
+
+    @app.put("/api/seed-profiles/{profile_id}/accounts")
+    def assign_seed_profile_accounts(profile_id: str, payload: Dict[str, Any]):
+        if not db.get_seed_profile(profile_id):
+            raise HTTPException(status_code=404, detail="Seed profile not found")
+        account_ids = payload.get("account_ids")
+        if not isinstance(account_ids, list):
+            raise HTTPException(status_code=400, detail="account_ids must be a list")
+        result = db.set_seed_profile_accounts(profile_id, account_ids)
+        fleet_manager.refresh_workers_for_accounts(result.get("affected") or [])
+        updated_profile = db.get_seed_profile(profile_id)
+        return {
+            "status": "ok",
+            "profile": updated_profile,
+            "assigned": result["assigned"],
+            "unassigned": result["unassigned"],
+            "affected_account_ids": result["affected"],
         }
 
     @app.post("/api/devices/{device_id}/switch-account")
@@ -658,8 +986,22 @@ def create_app(
     @app.post("/api/config")
     def update_config(payload: Dict[str, Any]):
         deep_update(app.state.config, payload)
+        if (
+            isinstance(payload.get("scheduler"), dict)
+            and "windows" in payload["scheduler"]
+            and isinstance(payload["scheduler"]["windows"], dict)
+        ):
+            app.state.config.setdefault("scheduler", {})
+            app.state.config["scheduler"]["windows"] = dict(payload["scheduler"]["windows"])
         if fleet_manager.base_config is not app.state.config:
             deep_update(fleet_manager.base_config, payload)
+            if (
+                isinstance(payload.get("scheduler"), dict)
+                and "windows" in payload["scheduler"]
+                and isinstance(payload["scheduler"]["windows"], dict)
+            ):
+                fleet_manager.base_config.setdefault("scheduler", {})
+                fleet_manager.base_config["scheduler"]["windows"] = dict(payload["scheduler"]["windows"])
         runner.update_config(app.state.config)
         scheduler.config = app.state.config.get("scheduler", {})
         scheduler.enabled = scheduler.config.get("enabled", True)
@@ -749,6 +1091,10 @@ def create_app(
     def action_test_tags(device_id: Optional[str] = None, account_id: Optional[str] = None):
         return _exec_test_tags(_resolve_worker(device_id, account_id))
 
+    @app.post("/api/actions/touch")
+    def action_touch(payload: Dict[str, Any] = Body(default_factory=dict), device_id: Optional[str] = None):
+        return _exec_touch(_resolve_worker(device_id), payload)
+
     @app.get("/api/screen")
     def get_screen_raw(device_id: Optional[str] = None):
         return _exec_screen_raw(_resolve_worker(device_id))
@@ -822,6 +1168,10 @@ def create_app(
     @app.api_route("/api/devices/{device_id}/actions/test-tags", methods=["GET", "POST"])
     def device_action_test_tags(device_id: str, account_id: Optional[str] = None):
         return _exec_test_tags(_resolve_worker(device_id, account_id))
+
+    @app.post("/api/devices/{device_id}/actions/touch")
+    def device_action_touch(device_id: str, payload: Dict[str, Any] = Body(default_factory=dict)):
+        return _exec_touch(_resolve_worker(device_id), payload)
 
     @app.get("/api/devices/{device_id}/screen")
     def device_screen_raw(device_id: str):
@@ -1019,21 +1369,34 @@ def create_app(
                 added_keywords.append(clean_k)
 
         if account_id:
+            linked_profile, _ = _resolve_account_seed_context(acct)
             overrides = dict(acct.get("config_overrides") or {})
-            overrides_niche = dict(overrides.get("niche") or {})
-            overrides_niche["seed_terms"] = existing_seeds
+            overrides_niche = dict(overrides.get("niche") or {}) if isinstance(overrides.get("niche"), dict) else {}
             overrides_niche["target_keywords"] = existing_keywords
+
+            if linked_profile is not None:
+                if added_seeds:
+                    updated_profile = db.update_seed_profile(
+                        linked_profile["profile_id"],
+                        seed_terms=existing_seeds,
+                    )
+                    if updated_profile:
+                        fleet_manager.refresh_workers_for_accounts(
+                            updated_profile.get("assigned_account_ids") or []
+                        )
+            else:
+                overrides_niche["seed_terms"] = existing_seeds
+
             overrides["niche"] = overrides_niche
             db.update_account(str(account_id), config_overrides=overrides)
             updated_eff = fleet_manager.get_effective_config(str(account_id))
-            worker = fleet_manager.ensure_worker(acct["device_id"])
-            if worker.runner.account_id == account_id:
-                worker.runner.update_config(updated_eff)
+            fleet_manager.refresh_workers_for_accounts([str(account_id)])
             return {
                 "success": True,
                 "added_seeds": added_seeds,
                 "added_keywords": added_keywords,
                 "config": updated_eff["niche"],
+                "updated_seed_profile_id": linked_profile["profile_id"] if linked_profile else "",
             }
 
         niche_cfg["seed_terms"] = existing_seeds

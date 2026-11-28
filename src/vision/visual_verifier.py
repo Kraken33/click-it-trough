@@ -661,7 +661,13 @@ class LayoutProbe:
             else:
                 in_run = False
         mid_std = float(kb.std())
-        passed = gutter_runs >= 4 and mid_std >= 16.0 and (float(np.mean(kb < 95.0)) >= 0.45 or float(np.mean(kb > 165.0)) >= 0.45)
+        pure_white_ratio = float(np.mean(kb >= 245.0))
+        passed = (
+            4 <= gutter_runs <= 7
+            and mid_std >= 16.0
+            and pure_white_ratio < 0.55
+            and (float(np.mean(kb < 95.0)) >= 0.45 or float(np.mean(kb > 165.0)) >= 0.45)
+        )
         return ProbeResult(
             self.name,
             self.kind,
@@ -669,7 +675,7 @@ class LayoutProbe:
             passed,
             min(1.0, gutter_runs / 5.0) if passed else 0.0,
             self.weight,
-            {"gutter_runs": gutter_runs, "std": round(mid_std, 1)},
+            {"gutter_runs": gutter_runs, "std": round(mid_std, 1), "pure_white": round(pure_white_ratio, 3)},
         )
 
     def _eval_modal_dialog_suspect(self, frame: FrameView) -> ProbeResult:
@@ -714,7 +720,12 @@ class LayoutProbe:
         bottom_dark = float(np.mean(bottom_gray < 50.0))
         body_std = float(body_gray.std())
 
-        passed = white_ratio >= 0.48 and header_white >= 0.60 and bottom_dark < 0.45 and body_std >= 5.0
+        passed = (
+            (white_ratio >= 0.48 or (white_ratio >= 0.40 and header_white >= 0.85))
+            and header_white >= 0.60
+            and bottom_dark < 0.45
+            and body_std >= 5.0
+        )
         score = min(1.0, white_ratio / 0.65) if passed else 0.0
         return ProbeResult(
             self.name,

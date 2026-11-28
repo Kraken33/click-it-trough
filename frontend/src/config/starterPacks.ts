@@ -1,0 +1,111 @@
+export interface StarterNichePack {
+  id: string;
+  name: string;
+  description: string;
+  seed_terms: string[];
+}
+
+export const STARTER_NICHE_PACKS: StarterNichePack[] = [
+  {
+    id: 'ai-indie-tech',
+    name: 'AI & Indie Tech',
+    description: 'AI tools, SaaS builders, vibe coding, and startup founders.',
+    seed_terms: [
+      'AI tools',
+      'build a SaaS',
+      'indie hacker',
+      'AI workflow automation',
+      'solo founder journey',
+      'coding with AI',
+      'micro SaaS ideas',
+      'startup MVP',
+      'UI UX design',
+      'productivity apps',
+    ],
+  },
+  {
+    id: 'fitness-wellness',
+    name: 'Fitness & Wellness',
+    description: 'Strength training, meal prep, mobility, and daily habits.',
+    seed_terms: [
+      'gym workout routine',
+      'high protein meal prep',
+      'hypertrophy training tips',
+      'morning mobility routine',
+      'fat loss nutrition',
+      'running training plan',
+      'home workout no equipment',
+      'healthy habits',
+      'gym motivation',
+      'strength training form',
+    ],
+  },
+  {
+    id: 'ecommerce-ugc',
+    name: 'E-commerce & UGC',
+    description: 'DTC brands, viral product hooks, Shopify growth, and UGC.',
+    seed_terms: [
+      'UGC creator tips',
+      'viral product marketing',
+      'Shopify store design',
+      'ecommerce brand building',
+      'short form video hooks',
+      'product photography tips',
+      'TikTok shop finds',
+      'DTC marketing strategy',
+      'ad creative breakdown',
+      'brand storytelling',
+    ],
+  },
+  {
+    id: 'personal-finance',
+    name: 'Personal Finance',
+    description: 'Investing basics, budgeting, side hustles, and wealth building.',
+    seed_terms: [
+      'index fund investing',
+      'personal finance tips',
+      'budgeting for beginners',
+      'passive income ideas',
+      'side hustle 2026',
+      'financial freedom',
+      'money management habits',
+      'dividend investing',
+      'small business taxes',
+      'credit score tips',
+    ],
+  },
+  {
+    id: 'filmmaking-creators',
+    name: 'Creator & Filmmaking',
+    description: 'Video editing, camera gear, lighting, and content strategy.',
+    seed_terms: [
+      'CapCut editing tutorial',
+      'cinematic iPhone video',
+      'desk setup lighting',
+      'YouTube Shorts editing',
+      'storytelling for creators',
+      'color grading tips',
+      'creator camera gear',
+      'content creation workflow',
+      'sound design for video',
+      'viral video pacing',
+    ],
+  },
+  {
+    id: 'crypto-web3',
+    name: 'Crypto & Web3',
+    description: 'Bitcoin market analysis, DeFi ecosystems, and on-chain news.',
+    seed_terms: [
+      'bitcoin market update',
+      'crypto news today',
+      'ethereum defi',
+      'solana ecosystem',
+      'crypto trading strategy',
+      'blockchain explained',
+      'altcoin research',
+      'web3 builder',
+      'hardware wallet security',
+      'macro crypto analysis',
+    ],
+  },
+];

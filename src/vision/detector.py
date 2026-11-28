@@ -154,9 +154,9 @@ class ScreenDetector:
     # Indicators that iOS SpringBoard / Homescreen is active
     HOMESCREEN_PATTERNS = [
         r"app library",
-        r"suggestions",
+        r"siri suggestions",
         r"recently added",
-        r"productivity",
+        r"productivity\s*&\s*finance",
         r"utilities",
         r"бібліотека програм",
         r"библиотека приложений",
@@ -547,6 +547,11 @@ class ScreenDetector:
         Returns (is_homescreen, list_of_matched_indicators).
         """
         raw_text = text.lower() if text is not None else self.ocr.extract_text(screen_image).lower()
+        if any(
+            tok in raw_text
+            for tok in ("add to story", "original audio", "improve suggestions and ads", "copy link")
+        ):
+            return False, []
         matched = [p for p in self.HOMESCREEN_PATTERNS if re.search(p, raw_text)]
         if matched:
             return True, matched

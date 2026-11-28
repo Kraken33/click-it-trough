@@ -32,8 +32,40 @@ class YouTubeDriver(PlatformDriver):
             return detector.is_app_open(screen_image, text=text)
         return detector.is_tiktok_open(screen_image, text=text)
 
-    def _tap_shorts_tab(self, runner_or_gesture: Any, client: Any = None, w: int = 414, h: int = 896) -> None:
+    @staticmethod
+    def _portrait_dims(gesture: Any) -> Tuple[int, int]:
+        w = int(getattr(gesture, "screen_width", 414) or 414)
+        h = int(getattr(gesture, "screen_height", 896) or 896)
+        if w > h > 0:
+            w, h = h, w
+            try:
+                gesture.screen_width = w
+                gesture.screen_height = h
+            except Exception:
+                pass
+        return w, h
+
+    def _tap_shorts_tab(
+        self,
+        runner_or_gesture: Any,
+        client: Any = None,
+        w: int = 414,
+        h: int = 896,
+        detector: Any = None,
+        screen: Any = None,
+    ) -> None:
         gesture = getattr(runner_or_gesture, "gesture", runner_or_gesture)
+        if w > h > 0:
+            w, h = h, w
+        det = detector if detector is not None else getattr(runner_or_gesture, "detector", None)
+        if det is not None and screen is not None and callable(getattr(det, "find_bottom_tab_coord", None)):
+            try:
+                ocr_coord = det.find_bottom_tab_coord(screen, "shorts")
+            except Exception:
+                ocr_coord = None
+            if ocr_coord is not None and client is not None:
+                client.tap(w * ocr_coord[0], h * ocr_coord[1])
+                return
         if callable(getattr(gesture, "tap_shorts_tab", None)):
             gesture.tap_shorts_tab()
         elif callable(getattr(gesture, "tap_reels_tab", None)):
@@ -41,6 +73,33 @@ class YouTubeDriver(PlatformDriver):
         elif client is not None:
             sx, sy = self.profile.coords.reels_tab
             client.tap(w * sx, h * sy)
+
+    def _tap_home_tab(
+        self,
+        runner_or_gesture: Any,
+        client: Any = None,
+        w: int = 414,
+        h: int = 896,
+        detector: Any = None,
+        screen: Any = None,
+    ) -> None:
+        gesture = getattr(runner_or_gesture, "gesture", runner_or_gesture)
+        if w > h > 0:
+            w, h = h, w
+        det = detector if detector is not None else getattr(runner_or_gesture, "detector", None)
+        if det is not None and screen is not None and callable(getattr(det, "find_bottom_tab_coord", None)):
+            try:
+                ocr_coord = det.find_bottom_tab_coord(screen, "home")
+            except Exception:
+                ocr_coord = None
+            if ocr_coord is not None and client is not None:
+                client.tap(w * ocr_coord[0], h * ocr_coord[1])
+                return
+        if callable(getattr(gesture, "tap_home_tab", None)):
+            gesture.tap_home_tab()
+        elif client is not None:
+            hx, hy = self.profile.coords.home_tab
+            client.tap(w * hx, h * hy)
 
     def _tap_search_icon(self, gesture: Any, client: Any, w: int, h: int) -> None:
         if callable(getattr(gesture, "tap_search_icon", None)):
@@ -50,6 +109,13 @@ class YouTubeDriver(PlatformDriver):
             sy = h * random.uniform(*self.profile.coords.search_icon_y_range)
             client.tap(sx, sy)
 
+    @staticmethod
+    def _tap_home_search_icon(client: Any, w: int, h: int) -> None:
+        """Taps the permanent top-right Search magnifying glass on the YouTube Home tab (~0.932, 0.072)."""
+        sx = w * random.uniform(0.912, 0.946)
+        sy = h * random.uniform(0.064, 0.082)
+        client.tap(sx, sy)
+
     def prepare_session_feed(self, runner: Any) -> bool:
         """
         Ensures YouTube transitions from Home / Subscriptions / You / overlays to the
@@ -58,7 +124,7 @@ class YouTubeDriver(PlatformDriver):
         if runner._stop_event.is_set():
             return False
 
-        w, h = runner.gesture.screen_width, runner.gesture.screen_height
+        w, h = self._portrait_dims(runner.gesture)
 
         def _get_screen() -> Optional[Any]:
             scr = None
@@ -151,9 +217,18 @@ class YouTubeDriver(PlatformDriver):
             )
             return False
 
+        def _is_home_opened_short(scr: Any) -> bool:
+            fn = getattr(runner.detector, "detect_active_pill_tab", None)
+            if not callable(fn) or scr is None:
+                return False
+            try:
+                return fn(scr) == 0
+            except Exception:
+                return False
+
         last_screen = screen
         state, markers = runner.detector.detect_screen_state(screen)
-        if state == "feed":
+        if state == "feed" and not _is_home_opened_short(screen):
             runner._broadcast_status("YouTube Shorts full-screen feed confirmed ✅")
             return True
 
@@ -199,24 +274,35 @@ class YouTubeDriver(PlatformDriver):
                     last_screen = refreshed
                     state, markers = runner.detector.detect_screen_state(screen)
 
-            if state == "feed":
+            if state == "feed" and not _is_home_opened_short(screen):
                 runner._broadcast_status("YouTube Shorts full-screen feed confirmed ✅")
                 return True
 
-            if state == "search_video":
+            if state == "feed" and _is_home_opened_short(screen):
+                runner._broadcast_status("Switching from Home-opened Short to Shorts tab...")
+                self._tap_shorts_tab(runner, runner.wda, w, h, detector=runner.detector, screen=screen)
+            elif state == "search_video":
                 runner._broadcast_status("Backing out of Search Short to Shorts tab...")
                 runner.gesture.tap_profile_back()
             elif state == "long_video":
                 runner._broadcast_status("Minimizing long-form YouTube video & opening Shorts tab...")
-                runner.wda.swipe(direction="down", x=w * 0.50, y=h * 0.18, velocity=2200.0)
-                time.sleep(0.5)
-                self._tap_shorts_tab(runner, runner.wda, w, h)
+                if attempt == 1:
+                    runner.wda.swipe(direction="down", x=w * 0.50, y=h * 0.18, velocity=2200.0)
+                else:
+                    drag_ok = runner.wda.press_and_drag_with_velocity(
+                        w * 0.50, h * 0.16, w * 0.50, h * 0.74,
+                        velocity=2400.0, press_duration=0.02, hold_duration=0.0,
+                    )
+                    if not drag_ok:
+                        runner.wda.swipe(direction="down", x=w * 0.50, y=h * 0.18, velocity=2200.0)
+                time.sleep(0.6)
+                self._tap_shorts_tab(runner, runner.wda, w, h, detector=runner.detector, screen=screen)
             elif state == "search":
                 runner.wda.dismiss_keyboard()
                 runner.gesture.tap_profile_back()
             else:
                 runner._broadcast_status("Opening YouTube Shorts tab (2nd bottom icon)...")
-                self._tap_shorts_tab(runner, runner.wda, w, h)
+                self._tap_shorts_tab(runner, runner.wda, w, h, detector=runner.detector, screen=screen)
 
             t_end = time.time() + 2.4
             while time.time() < t_end:
@@ -228,7 +314,7 @@ class YouTubeDriver(PlatformDriver):
                     continue
                 last_screen = post_screen
                 post_st, post_markers = runner.detector.detect_screen_state(post_screen)
-                if post_st == "feed":
+                if post_st == "feed" and (not _is_home_opened_short(post_screen) or attempt >= 3):
                     runner._broadcast_status("YouTube Shorts full-screen feed confirmed ✅")
                     return True
                 if post_st == "popup" and _is_captcha(post_screen, post_markers):
@@ -360,11 +446,11 @@ class YouTubeDriver(PlatformDriver):
     def recover_step_action(
         self, runner: Any, state: str, markers: List[str], screen: Any, step: int
     ) -> Optional[str]:
-        w, h = runner.gesture.screen_width, runner.gesture.screen_height
+        w, h = self._portrait_dims(runner.gesture)
 
         if state == "more_sheet":
             if step >= 2:
-                runner.wda.swipe(w * 0.50, h * 0.56, w * 0.50, h * 0.92, duration=0.25)
+                runner.wda.drag_from_to(w * 0.50, h * 0.56, w * 0.50, h * 0.92, duration_sec=0.25)
                 return "YouTube More sheet: Dragging sheet down to dismiss"
             runner.wda.tap(w * 0.50, h * 0.22)
             return "YouTube More sheet: Tapping upper backdrop to dismiss"
@@ -372,14 +458,26 @@ class YouTubeDriver(PlatformDriver):
         if state == "long_video":
             if step == 1:
                 runner.wda.swipe(direction="down", x=w * 0.50, y=h * 0.18, velocity=2200.0)
-                time.sleep(0.35)
-                self._tap_shorts_tab(runner, runner.wda, w, h)
+                time.sleep(0.45)
+                self._tap_shorts_tab(runner, runner.wda, w, h, detector=runner.detector, screen=screen)
                 return "YouTube long-form video: Minimizing player & tapping Shorts tab"
-            self._tap_shorts_tab(runner, runner.wda, w, h)
-            return "YouTube long-form video: Tapping Shorts 2nd bottom tab"
+            drag_ok = runner.wda.press_and_drag_with_velocity(
+                w * 0.50,
+                h * 0.16,
+                w * 0.50,
+                h * 0.76,
+                velocity=2400.0,
+                press_duration=0.02,
+                hold_duration=0.0,
+            )
+            if not drag_ok:
+                runner.wda.swipe(direction="down", x=w * 0.50, y=h * 0.18, velocity=2200.0)
+            time.sleep(0.5)
+            self._tap_shorts_tab(runner, runner.wda, w, h, detector=runner.detector, screen=screen)
+            return "YouTube long-form video: Dragging player down & tapping Shorts 2nd bottom tab"
 
         if state in ("feed_wrong_tab", "other_tab"):
-            self._tap_shorts_tab(runner, runner.wda, w, h)
+            self._tap_shorts_tab(runner, runner.wda, w, h, detector=runner.detector, screen=screen)
             return f"YouTube '{state}': Tapping Shorts 2nd bottom tab"
 
         if state == "profile":
@@ -387,13 +485,13 @@ class YouTubeDriver(PlatformDriver):
             if markers and "yt_accounts_sheet" in markers:
                 runner.wda.tap(w * 0.08, h * 0.075)
                 return "YouTube Accounts sheet: Tapping top-left close 'X'"
-            self._tap_shorts_tab(runner, runner.wda, w, h)
+            self._tap_shorts_tab(runner, runner.wda, w, h, detector=runner.detector, screen=screen)
             return "YouTube profile/You tab: Tapping Shorts 2nd bottom tab"
 
         if state == "search":
             runner.wda.dismiss_keyboard()
             if markers and "search_results" in markers:
-                self._tap_shorts_tab(runner, runner.wda, w, h)
+                self._tap_shorts_tab(runner, runner.wda, w, h, detector=runner.detector, screen=screen)
                 return "YouTube Search results: Tapping Shorts 2nd bottom tab"
             runner.gesture.tap_profile_back()
             return "YouTube Search input: Tapping top-left back chevron"
@@ -482,7 +580,7 @@ class YouTubeDriver(PlatformDriver):
         post_swipe_pause_range: Tuple[float, float] = kwargs.get("post_swipe_pause_range", (0.7, 1.5))
         failure_reporter: Optional[Callable[..., Any]] = kwargs.get("failure_reporter")
 
-        w, h = gesture.screen_width, gesture.screen_height
+        w, h = self._portrait_dims(gesture)
         last_captured_screen = None
 
         def _report(
@@ -603,17 +701,63 @@ class YouTubeDriver(PlatformDriver):
                 search_opened = True
                 search_page_screen = initial_screen
 
+            cur_screen = initial_screen
+            cur_st = initial_st
+
+            def _has_top_search_bar(scr: Any) -> bool:
+                if scr is None or detector is None or not hasattr(detector.ocr, "extract_header_text"):
+                    return False
+                try:
+                    hdr = (detector.ocr.extract_header_text(scr) or "").lower()
+                    return "search" in hdr
+                except Exception:
+                    return False
+
             for attempt in range(1, 4):
                 if search_opened:
                     break
                 if should_stop():
                     return False
 
-                if attempt == 1 and initial_st == "search_video":
-                    # Top search pill is visible at (0.45, 0.078) on search_video
-                    client.tap(w * 0.45, h * 0.078)
+                if attempt == 1:
+                    if cur_st == "feed_wrong_tab":
+                        # Home tab has permanent Search magnifying glass at top-right (~0.932, 0.072)
+                        self._tap_home_search_icon(client, w, h)
+                    elif cur_st == "search_video" or _has_top_search_bar(cur_screen):
+                        # Top search pill ('Search related content' or query pill) at (0.45, 0.076)
+                        client.tap(w * 0.45, h * 0.076)
+                    else:
+                        self._tap_search_icon(gesture, client, w, h)
+                elif attempt == 2:
+                    # Fallback when Shorts top-right Search icon is auto-hidden (or Home-opened Short):
+                    # switch to Home tab where the top-right Search magnifying glass is permanently visible.
+                    if cur_st == "feed_wrong_tab":
+                        self._tap_home_search_icon(client, w, h)
+                    else:
+                        notify("Shorts Search icon hidden; opening YouTube Home tab for Search...")
+                        self._tap_home_tab(gesture, client, w, h, detector=detector, screen=cur_screen)
+                        time.sleep(1.0)
+                        if device_manager and detector:
+                            home_scr = _fresh_screen(device_manager)
+                            if home_scr is not None:
+                                last_captured_screen = home_scr
+                                cur_screen = home_scr
+                                cur_st, _ = detector.detect_screen_state(home_scr)
+                        self._tap_home_search_icon(client, w, h)
                 else:
-                    self._tap_search_icon(gesture, client, w, h)
+                    # Attempt 3: ensure Home tab & tap Search icon (or back out if Notifications opened)
+                    if cur_screen is not None and detector is not None and hasattr(detector.ocr, "extract_header_text"):
+                        try:
+                            hdr = (detector.ocr.extract_header_text(cur_screen) or "").lower()
+                            if "notification" in hdr:
+                                gesture.tap_profile_back()
+                                time.sleep(0.7)
+                        except Exception:
+                            pass
+                    if cur_st != "feed_wrong_tab":
+                        self._tap_home_tab(gesture, client, w, h, detector=detector, screen=cur_screen)
+                        time.sleep(1.0)
+                    self._tap_home_search_icon(client, w, h)
 
                 if device_manager and detector:
                     t_end = time.time() + 2.8
@@ -625,6 +769,7 @@ class YouTubeDriver(PlatformDriver):
                         if not post_screen:
                             continue
                         last_captured_screen = post_screen
+                        cur_screen = post_screen
                         is_srch, markers = detector.is_search_page_open(post_screen)
                         if is_srch and not _safe_bool_check("is_search_results_open", post_screen):
                             notify(f"YouTube Search input verified open [{', '.join(markers[:2]) or 'search'}] ✅")
@@ -633,6 +778,11 @@ class YouTubeDriver(PlatformDriver):
                             break
                     if search_opened:
                         break
+                    if cur_screen is not None:
+                        try:
+                            cur_st, _ = detector.detect_screen_state(cur_screen)
+                        except Exception:
+                            pass
                     notify(f"YouTube Search input not confirmed on attempt {attempt}. Retrying...")
                 else:
                     time.sleep(1.0)
@@ -873,9 +1023,9 @@ class YouTubeDriver(PlatformDriver):
                         if step % 2 == 1:
                             gesture.tap_profile_back()
                         else:
-                            self._tap_shorts_tab(gesture, client, w, h)
+                            self._tap_shorts_tab(gesture, client, w, h, detector=detector, screen=screen)
                     else:
-                        self._tap_shorts_tab(gesture, client, w, h)
+                        self._tap_shorts_tab(gesture, client, w, h, detector=detector, screen=screen)
                     time.sleep(0.95)
 
                 if not on_feed and recover_to_feed_fn:

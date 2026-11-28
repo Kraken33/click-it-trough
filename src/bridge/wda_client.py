@@ -1,9 +1,21 @@
 import base64
 import io
+import logging
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image
 import requests
+
+logger = logging.getLogger(__name__)
+
+
+def normalize_portrait_size(width: int, height: int) -> Tuple[int, int]:
+    """Ensures device UI point dimensions are always portrait (width <= height)."""
+    w = int(width)
+    h = int(height)
+    if w > h > 0:
+        return h, w
+    return w, h
 
 
 class WDAClientError(Exception):
@@ -301,6 +313,11 @@ class WDAClient:
         val = resp.json().get("value", {})
         width = int(val.get("width", 393))
         height = int(val.get("height", 852))
+        if width > height > 0:
+            logger.warning(
+                f"WDA reported landscape window size ({width}x{height}); normalizing to portrait ({height}x{width})."
+            )
+            width, height = height, width
         self._window_size = (width, height)
         return self._window_size
 

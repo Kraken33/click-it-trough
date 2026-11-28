@@ -3,6 +3,7 @@ import os
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import numpy as np
 from PIL import Image, ImageOps
 
 from ...vision.detector import ScreenDetector
@@ -268,6 +269,71 @@ class YouTubeScreenDetector(ScreenDetector):
 
         return False, []
 
+    def detect_active_pill_tab(self, screen_image: Optional[Image.Image]) -> Optional[int]:
+        """
+        Detects which tab is highlighted in YouTube iOS's modern 4-tab floating pill bottom bar:
+        0 = Home (cx~0.174), 1 = Shorts (cx~0.391), 2 = Create (cx~0.609), 3 = Profile (cx~0.826).
+        Returns None when no 4-tab floating pill highlight is present (e.g. 5-tab bar, watch page, blank frame).
+        """
+        if screen_image is None:
+            return None
+        try:
+            rgb = screen_image.convert("RGB") if screen_image.mode != "RGB" else screen_image
+            w, h = rgb.size
+            if w < 100 or h < 200:
+                return None
+            y0, y1 = int(h * 0.925), int(h * 0.972)
+            if y1 <= y0:
+                return None
+            band = np.asarray(rgb.crop((0, y0, w, y1)), dtype=np.float32).mean(axis=2)
+            slots = [(0.08, 0.27), (0.295, 0.485), (0.515, 0.705), (0.73, 0.92)]
+            medians = [float(np.median(band[:, int(w * a) : int(w * b)])) for a, b in slots]
+            best_idx = int(np.argmax(medians))
+            others = [m for i, m in enumerate(medians) if i != best_idx]
+            other_med = float(np.median(others))
+            other_spread = max(others) - min(others)
+            best_med = medians[best_idx]
+            if (
+                (best_med - other_med) >= 20.0
+                and other_spread <= 18.0
+                and other_med <= 75.0
+                and best_med <= 155.0
+            ):
+                return best_idx
+        except Exception:
+            pass
+        return None
+
+    def find_bottom_tab_coord(
+        self, screen_image: Optional[Image.Image], tab: str
+    ) -> Optional[Tuple[float, float]]:
+        """
+        Finds exact normalized (cx, cy) coordinate of a bottom-bar tab via OCR when YouTube
+        uses the labeled 5-tab bar (Home / Shorts / Subscriptions / You). Returns None on
+        icon-only 4-tab floating pill layouts so callers use calibrated 4-tab defaults.
+        """
+        if screen_image is None or not hasattr(self.ocr, "extract_observations"):
+            return None
+        tab_tokens = {
+            "home": {"home", "startseite", "главная", "головна"},
+            "shorts": {"shorts"},
+            "profile": {"you", "mein youtube", "вы", "ви", "tú", "vous"},
+        }.get(tab.lower(), set())
+        if not tab_tokens:
+            return None
+        try:
+            obs = self.ocr.extract_observations(screen_image) or []
+        except Exception:
+            return None
+        for txt, cx, cy, _bw, _bh in obs:
+            fy = float(cy)
+            if fy < 0.90:
+                continue
+            cleaned = re.sub(r"[^a-zA-Zа-яА-ЯіїєІЇЄ\s]", "", str(txt or "")).strip().lower()
+            if cleaned in tab_tokens:
+                return float(cx), fy
+        return None
+
     def _has_bottom_nav_labels(self, screen_image: Optional[Image.Image], raw_text: str) -> bool:
         """Checks whether YouTube's 5-tab bottom bar labels (Home/Shorts/Subscriptions/You) are present."""
         if screen_image is not None and hasattr(self.ocr, "extract_observations"):
@@ -297,6 +363,7 @@ class YouTubeScreenDetector(ScreenDetector):
     def _has_shorts_sidebar_cues(self, screen_image: Optional[Image.Image], raw_text: str) -> Tuple[bool, List[str]]:
         """Checks for YouTube Shorts right-hand vertical action stack (Heart/Comments/Save/Share/Remix)."""
         cues: List[str] = []
+        has_inline_shorts_sub = False
         if screen_image is not None and hasattr(self.ocr, "extract_observations"):
             try:
                 obs = self.ocr.extract_observations(screen_image) or []
@@ -310,11 +377,18 @@ class YouTubeScreenDetector(ScreenDetector):
                         cues.append(f"sidebar_{low}")
                     elif re.match(r"^\d+(?:[.,]\d+)?\s*[kmbt]?$", low):
                         cues.append("sidebar_count")
+                if 0.76 <= fy <= 0.905 and 0.10 <= fx <= 0.86:
+                    clean_sub = re.sub(r"[^a-zA-Zа-яА-ЯіїєІЇЄ'’\s]", "", low).strip()
+                    if clean_sub in self.SUBSCRIBE_WORDS or clean_sub in self.SUBSCRIBED_WORDS:
+                        has_inline_shorts_sub = True
 
         if not cues and screen_image is not None:
             metrics = self.extract_sidebar_metrics(screen_image)
             for k in metrics.keys():
                 cues.append(f"metric_{k}")
+
+        if len(cues) == 1 and has_inline_shorts_sub:
+            cues.append("inline_shorts_subscribe")
 
         if not cues:
             # Pure-text fallback for unit tests without pixel/observation data
@@ -359,9 +433,16 @@ class YouTubeScreenDetector(ScreenDetector):
                 obs = []
             if obs:
                 sheet_hits: List[str] = []
+                has_watch_page_sub = False
+                has_watch_page_views = False
                 for item_txt, cx, cy, _bw, _bh in obs:
                     fx, fy = float(cx), float(cy)
                     low = str(item_txt or "").strip().lower()
+                    clean_tok = re.sub(r"[^a-zA-Zа-яА-ЯіїєІЇЄ'’\s]", "", low).strip()
+                    if 0.30 <= fy <= 0.52 and clean_tok in (self.SUBSCRIBE_WORDS + self.SUBSCRIBED_WORDS):
+                        has_watch_page_sub = True
+                    if 0.28 <= fy <= 0.48 and re.search(r"\b\d+(?:[.,]\d+)?[km]?\s+views?\b", low):
+                        has_watch_page_views = True
                     # Header like "Comments 4.2k" around y=0.35..0.44
                     if 0.25 <= fy <= 0.46 and fx <= 0.55 and re.match(r"^(comments|kommentare|комментарии|коментарі)\b", low):
                         sheet_hits.append("comments_header")
@@ -373,6 +454,9 @@ class YouTubeScreenDetector(ScreenDetector):
                     if 0.36 <= fy <= 0.92:
                         if re.search(r"\b(\d+\s+repl(?:y|ies)|more replies|antworten|відповісти|ответить)\b", low):
                             sheet_hits.append("comment_replies")
+                # Guard: long-form 16:9 watch page has Subscribe + views above an inline Comments preview card
+                if has_watch_page_sub and has_watch_page_views and "comment_input_bar" not in sheet_hits:
+                    return False, []
                 return len(sheet_hits) > 0, sheet_hits
 
         return True, matched
@@ -419,6 +503,13 @@ class YouTubeScreenDetector(ScreenDetector):
 
         if any(re.search(p, f"{header_text} {raw_text}") for p in self.SEARCH_INPUT_PATTERNS):
             return True, ["yt_search_input"]
+
+        # Fallback: top header shows 'Search' placeholder with iOS keyboard visible (e.g. OCR clipped 'YouTube')
+        if re.search(r"\b(search|suche|поиск|пошук)\b", header_text) and not self._has_shorts_sidebar_cues(screen_image, raw_text)[0]:
+            if re.search(r"\b(123|space|return|search|пробел|найти|пошук)\b", raw_text) and (
+                re.search(r"\b123\b", raw_text) or re.search(r"\b(space|пробел)\b", raw_text)
+            ):
+                return True, ["yt_search_input_kb"]
 
         if self.is_search_results_open(screen_image, text=raw_text)[0]:
             return True, ["yt_search_results"]
@@ -495,11 +586,53 @@ class YouTubeScreenDetector(ScreenDetector):
             if re.search(p, raw_text)
         ]
         has_views_line = bool(re.search(r"\b\d+(?:[.,]\d+)?[km]?\s+views?\b", raw_text))
-        has_sub = bool(re.search(r"\b(subscribe|subscribed)\b", raw_text))
+        has_sub = bool(re.search(r"\b(subscribe|subscribed|abonnieren|подписаться|підписатися)\b", raw_text))
         if (len(long_cues) >= 2 and (has_views_line or has_sub)) or (
             re.search(r"\bup next\b", raw_text) and has_views_line
         ):
             return True, long_cues or ["yt_long_video"]
+
+        # Modern YouTube iOS 16:9 watch page uses icon-only action buttons (no Download/Clip text)
+        # with title/views/likes at y~0.32..0.40, Subscribe pill at y~0.38..0.46, and inline Comments card at y~0.44..0.56.
+        if screen_image is not None and hasattr(self.ocr, "extract_observations"):
+            try:
+                obs = self.ocr.extract_observations(screen_image) or []
+            except Exception:
+                obs = []
+            if obs:
+                has_upper_sub = False
+                has_upper_views = False
+                has_upper_meta = False
+                has_inline_comments = False
+                has_rec_duration = False
+                for txt, cx, cy, _bw, _bh in obs:
+                    fx, fy = float(cx), float(cy)
+                    low = str(txt or "").strip().lower()
+                    clean_tok = re.sub(r"[^a-zA-Zа-яА-ЯіїєІЇЄ'’\s]", "", low).strip()
+                    if 0.30 <= fy <= 0.56 and clean_tok in (self.SUBSCRIBE_WORDS + self.SUBSCRIBED_WORDS):
+                        has_upper_sub = True
+                    if 0.28 <= fy <= 0.48 and re.search(r"\b\d+(?:[.,]\d+)?[km]?\s+views?\b", low):
+                        has_upper_views = True
+                    if 0.28 <= fy <= 0.48 and (
+                        re.search(r"\b\d+\s*(?:sec|min|hr|hour|day|wk|week|mo|month|yr|year)s?\s+ago\b", low)
+                        or re.search(r"\b\d+(?:[.,]\d+)?[km]?\s+likes?\b", low)
+                    ):
+                        has_upper_meta = True
+                    if 0.40 <= fy <= 0.62 and (
+                        re.match(r"^(comments|kommentare|комментарии|коментарі)\s+\d+", low)
+                        or re.match(r"^(add a )?comment\.{2,3}$", low)
+                    ):
+                        has_inline_comments = True
+                    if 0.52 <= fy <= 0.92 and fx >= 0.72 and re.search(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", low):
+                        has_rec_duration = True
+
+                if has_upper_sub and (has_upper_views or has_inline_comments or has_upper_meta):
+                    return True, ["yt_long_video_watch_page"]
+                if has_upper_views and (has_inline_comments or has_rec_duration):
+                    return True, ["yt_long_video_watch_page"]
+
+        if has_views_line and has_sub and re.search(r"\bcomments?\s+\d+", raw_text):
+            return True, ["yt_long_video_comments_card"]
         return False, []
 
     def is_search_video_open(self, screen_image: Image.Image, text: Optional[str] = None) -> Tuple[bool, List[str]]:
@@ -539,7 +672,16 @@ class YouTubeScreenDetector(ScreenDetector):
                 fx, fy = float(cx), float(cy)
                 clean = str(txt or "").strip().lower()
                 if 0.055 <= fy <= 0.105 and 0.14 <= fx <= 0.78 and len(clean) >= 3:
-                    if clean not in ("shorts", "premium", "youtube", "live", "following", "subscriptions"):
+                    if clean not in (
+                        "shorts",
+                        "premium",
+                        "youtube",
+                        "live",
+                        "following",
+                        "subscriptions",
+                        "search related content",
+                        "search youtube",
+                    ):
                         has_top_query = True
                         break
 
@@ -591,6 +733,25 @@ class YouTubeScreenDetector(ScreenDetector):
 
         if re.search(r"\b(premium|youtube)\b", header_text) and not self.is_search_page_open(screen_image, text=raw_text)[0]:
             return True, ["yt_home_header"]
+
+        # Modern 4-tab YouTube Home tab chip bar (Home | Subs | Music | Live | More) or active Home pill (slot 0)
+        if screen_image is not None and hasattr(self.ocr, "extract_observations"):
+            try:
+                obs = self.ocr.extract_observations(screen_image) or []
+            except Exception:
+                obs = []
+            home_chip_hits = sum(
+                1
+                for txt, _cx, cy, _bw, _bh in obs
+                if 0.10 <= float(cy) <= 0.17
+                and str(txt or "").strip().lower() in ("home", "subs", "music", "live", "more", "all", "podcasts")
+            )
+            if home_chip_hits >= 2 and not self.is_search_results_open(screen_image, text=raw_text)[0]:
+                return True, ["yt_home_chips"]
+
+        active_pill = self.detect_active_pill_tab(screen_image)
+        if active_pill == 0 and not self.is_profile_page_open(screen_image, text=raw_text)[0] and not self.is_search_results_open(screen_image, text=raw_text)[0]:
+            return True, ["yt_home_pill_active"]
 
         if self._has_bottom_nav_labels(screen_image, raw_text):
             if not self.is_profile_page_open(screen_image, text=raw_text)[0] and not self.is_search_results_open(screen_image, text=raw_text)[0]:

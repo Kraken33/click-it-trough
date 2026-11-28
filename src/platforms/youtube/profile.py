@@ -29,7 +29,7 @@ YOUTUBE_DEFAULT_OVERRIDES = {
     },
 }
 
-# Calibrated against live iPhone YouTube iOS (414x896 pt / 1242x2688 px)
+# Calibrated against live iPhone YouTube iOS (414x896 pt / 1242x2688 px, 4-tab floating pill bar)
 YOUTUBE_COORDS = PlatformCoords(
     heart_x_range=(0.900, 0.942),
     heart_y_range=(0.514, 0.538),
@@ -39,16 +39,16 @@ YOUTUBE_COORDS = PlatformCoords(
     bookmark_y_range=(0.648, 0.672),
     more_x_range=(0.910, 0.948),
     more_y_range=(0.066, 0.084),
-    home_tab=(0.104, 0.938),
+    home_tab=(0.174, 0.949),
     explore_tab=(0.812, 0.075),
-    reels_tab=(0.300, 0.938),
-    profile_tab=(0.893, 0.938),
+    reels_tab=(0.391, 0.949),
+    profile_tab=(0.826, 0.949),
     author_handle_x_range=(0.14, 0.36),
-    author_handle_y_range=(0.838, 0.858),
+    author_handle_y_range=(0.800, 0.855),
     profile_first_video_x_range=(0.15, 0.30),
     profile_first_video_y_range=(0.45, 0.55),
     follow_btn_x_range=(0.42, 0.58),
-    follow_btn_y_range=(0.835, 0.858),
+    follow_btn_y_range=(0.798, 0.855),
     comment_backdrop_x_range=(0.40, 0.60),
     comment_backdrop_y_range=(0.12, 0.22),
     comment_close_x_range=(0.91, 0.96),

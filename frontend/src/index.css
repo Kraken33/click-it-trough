@@ -2,9 +2,30 @@
 
 :root {
   color-scheme: dark;
+  --surface-0: #090a0f;
+  --surface-1: #0f1118;
+  --surface-2: #151824;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
 }
 
-/* Modal dialog scroll containment and backdrop styling */
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--surface-0);
+  color: #f1f5f9;
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* --------------------------------------------------------------------------
+ * Native <dialog> scroll containment & backdrop styling
+ * -------------------------------------------------------------------------- */
 dialog:modal {
   overscroll-behavior: contain;
 }
@@ -12,17 +33,123 @@ dialog:modal {
 dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
-  background-color: rgba(0, 0, 0, 0.78);
-  backdrop-filter: blur(4px);
+  background-color: rgba(4, 5, 10, 0.78);
+  backdrop-filter: blur(6px);
 }
 
-body {
+/* --------------------------------------------------------------------------
+ * Viewport-aware Popover Menu (Device Tools)
+ * Gated with @supports so unsupported browsers keep safe fallback placement
+ * -------------------------------------------------------------------------- */
+[popover].wf-popover-panel {
   margin: 0;
   padding: 0;
-  background-color: #090a0f;
-  color: #f3f4f6;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  -webkit-font-smoothing: antialiased;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+}
+
+@supports (position-area: block-end) {
+  [popover].wf-popover-panel {
+    inset: auto;
+    margin-block-start: 0.5rem;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+@supports not (position-area: block-end) {
+  [popover].wf-popover-panel {
+    position: fixed;
+    inset: 4rem 1.5rem auto auto;
+    margin: 0;
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * Top-Layer Toast Notifications (popover="manual")
+ * -------------------------------------------------------------------------- */
+[popover].wf-toast-item {
+  position: fixed;
+  inset: auto 1.25rem 1.25rem auto;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  max-width: min(24rem, calc(100vw - 2.5rem));
+  opacity: 0;
+  transform: translateY(8px);
+}
+
+[popover].wf-toast-item:is(:popover-open, .\:popover-open) {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [popover].wf-toast-item {
+    transition: opacity 0.2s ease, transform 0.2s ease, display 0.2s ease, overlay 0.2s ease;
+    transition-behavior: allow-discrete;
+  }
+
+  @starting-style {
+    [popover].wf-toast-item:is(:popover-open, .\:popover-open) {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * Native <details> / <summary> Accordion
+ * -------------------------------------------------------------------------- */
+details.wf-accordion > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+details.wf-accordion > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.wf-accordion > summary .wf-accordion-chevron {
+  transition: transform 0.2s ease;
+}
+
+details.wf-accordion[open] > summary .wf-accordion-chevron {
+  transform: rotate(90deg);
+}
+
+details.wf-accordion::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+details.wf-accordion:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details.wf-accordion::details-content {
+    transition: block-size 0.26s ease-in-out, content-visibility 0.26s ease-in-out, display 0.26s ease-in-out;
+    transition-behavior: allow-discrete;
+  }
+}
+
+/* Screen-reader only helper */
+.sr-only-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 /* Custom scrollbars */
@@ -31,12 +158,12 @@ body {
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #11131a;
+  background: #0d0f16;
 }
 ::-webkit-scrollbar-thumb {
-  background: #272a37;
-  border-radius: 3px;
+  background: #232736;
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #3b3f52;
+  background: #353b52;
 }

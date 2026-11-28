@@ -1950,8 +1950,10 @@ class SessionRunner:
 
         try:
             w, h = self.wda.get_window_size()
-            self.gesture.screen_width = w
-            self.gesture.screen_height = h
+            if hasattr(self.gesture, "set_screen_size"):
+                self.gesture.set_screen_size(w, h)
+            else:
+                self.gesture.screen_width, self.gesture.screen_height = (h, w) if w > h > 0 else (w, h)
         except Exception:
             pass
 
@@ -2097,8 +2099,10 @@ class SessionRunner:
             self.wda.ensure_session()
             self.wda._apply_session_settings()
             w, h = self.wda.get_window_size()
-            self.gesture.screen_width = w
-            self.gesture.screen_height = h
+            if hasattr(self.gesture, "set_screen_size"):
+                self.gesture.set_screen_size(w, h)
+            else:
+                self.gesture.screen_width, self.gesture.screen_height = (h, w) if w > h > 0 else (w, h)
         except Exception:
             try:
                 self.device_manager.check_connection()
@@ -2107,8 +2111,10 @@ class SessionRunner:
                 self.wda.ensure_session()
                 self.wda._apply_session_settings()
                 w, h = self.wda.get_window_size()
-                self.gesture.screen_width = w
-                self.gesture.screen_height = h
+                if hasattr(self.gesture, "set_screen_size"):
+                    self.gesture.set_screen_size(w, h)
+                else:
+                    self.gesture.screen_width, self.gesture.screen_height = (h, w) if w > h > 0 else (w, h)
             except Exception as e2:
                 logger.error(f"Cannot initialize WDA session: {e2}")
                 self._report_failure(

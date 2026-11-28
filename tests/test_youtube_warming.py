@@ -321,6 +321,231 @@ class TestYouTubeShortsWarming(unittest.TestCase):
         self.assertIsInstance(res.state, str)
         self.assertGreaterEqual(res.latency_ms, 0.0)
 
+    def test_wda_and_gesture_normalize_landscape_window_size_to_portrait(self):
+        from src.bridge.wda_client import WDAClient, normalize_portrait_size
+        from src.physics.gesture import BiometricGestureEngine
+
+        self.assertEqual(normalize_portrait_size(896, 414), (414, 896))
+        self.assertEqual(normalize_portrait_size(414, 896), (414, 896))
+
+        client = WDAClient(base_url="http://127.0.0.1:8100")
+        client.session_id = "sess-1"
+        client.ensure_session = MagicMock(return_value="sess-1")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = '{"value":{"width":896,"height":414}}'
+        mock_resp.json.return_value = {"value": {"width": 896, "height": 414}}
+        client.http = MagicMock()
+        client.http.get.return_value = mock_resp
+
+        self.assertEqual(client.get_window_size(), (414, 896))
+
+        gesture = BiometricGestureEngine(client=MagicMock(), screen_width=896, screen_height=414, platform="youtube")
+        self.assertEqual((gesture.screen_width, gesture.screen_height), (414, 896))
+
+    def test_detector_modern_icon_only_long_video_watch_page(self):
+        # Exact OCR signature from live iPhone YouTube 16:9 watch page (fail_20261128_170546_afd9c2)
+        obs_long = [
+            ("My top secrets to running an AI Agent Workfo", 0.494, 0.340, 0.93, 0.023),
+            ("@GregIsenberg +1 2.9k likes 143k views 3 mo ago The Star more", 0.497, 0.369, 0.93, 0.015),
+            ("Subscribe", 0.234, 0.413, 0.15, 0.015),
+            ("Comments 232", 0.178, 0.470, 0.24, 0.014),
+            ("Comment...", 0.253, 0.509, 0.15, 0.011),
+            ("58:56", 0.920, 0.798, 0.09, 0.012),
+        ]
+        det = YouTubeScreenDetector(
+            _StubOCR(
+                text="My top secrets @GregIsenberg 2.9k likes 143k views 3 mo ago more Subscribe Comments 232 Comment... 58:56",
+                observations=obs_long,
+            )
+        )
+        self.assertFalse(det.is_comment_section_open(_blank_img())[0])
+        st, _ = det.detect_screen_state(_blank_img())
+        self.assertEqual(st, "long_video")
+
+    def test_detector_4tab_floating_pill_and_bright_short(self):
+        from PIL import ImageDraw
+
+        # Build synthetic 4-tab floating pill bar with Shorts tab (slot 1) highlighted
+        img_shorts = _blank_img(color=(19, 19, 19))
+        draw = ImageDraw.Draw(img_shorts)
+        draw.rectangle([int(414 * 0.295), int(896 * 0.925), int(414 * 0.485), int(896 * 0.972)], fill=(70, 70, 70))
+
+        # Build synthetic 4-tab floating pill bar with Home tab (slot 0) highlighted
+        img_home = _blank_img(color=(19, 19, 19))
+        draw_h = ImageDraw.Draw(img_home)
+        draw_h.rectangle([int(414 * 0.08), int(896 * 0.925), int(414 * 0.27), int(896 * 0.972)], fill=(70, 70, 70))
+
+        # Bright-background Short with only 1 OCR sidebar label + inline Subscribe + "Search related content" placeholder
+        obs_bright_short = [
+            ("Search related content", 0.44, 0.075, 0.55, 0.018),
+            ("Share", 0.918, 0.751, 0.08, 0.014),
+            ("@DavidOndrej", 0.24, 0.802, 0.20, 0.015),
+            ("Subscribe", 0.49, 0.802, 0.15, 0.015),
+        ]
+        det = YouTubeScreenDetector(
+            _StubOCR(
+                text="Search related content Share @DavidOndrej Subscribe",
+                header_text="Search related content",
+                observations=obs_bright_short,
+            )
+        )
+        self.assertEqual(det.detect_active_pill_tab(img_shorts), 1)
+        self.assertEqual(det.detect_active_pill_tab(img_home), 0)
+        self.assertIsNone(det.detect_active_pill_tab(_blank_img()))
+        # Placeholder "Search related content" must classify as 'feed', not 'search_video'
+        self.assertEqual(det.detect_screen_state(img_shorts)[0], "feed")
+
+    def test_youtube_prepare_session_feed_taps_4tab_shorts_even_if_dims_swapped(self):
+        obs_home = [
+            ("Premium", 0.198, 0.075, 0.17, 0.022),
+            ("Home", 0.115, 0.126, 0.10, 0.015),
+            ("Subs", 0.250, 0.126, 0.09, 0.015),
+            ("Shorts", 0.128, 0.180, 0.14, 0.020),
+        ]
+        obs_shorts = [
+            ("104k", 0.910, 0.548, 0.09, 0.015),
+            ("Share", 0.918, 0.751, 0.09, 0.014),
+            ("@lucie1380", 0.230, 0.802, 0.19, 0.015),
+            ("Subscribe", 0.445, 0.802, 0.15, 0.013),
+        ]
+        state_box = {"on_shorts": False}
+
+        class _SeqOCR:
+            def extract_text(self, image):
+                return "104k Share @lucie1380 Subscribe" if state_box["on_shorts"] else "Premium Home Subs Shorts"
+
+            def extract_header_text(self, image):
+                return "" if state_box["on_shorts"] else "Premium Home Subs"
+
+            def extract_observations(self, image):
+                return obs_shorts if state_box["on_shorts"] else obs_home
+
+        runner, wda, _dm = _make_runner_with_mocks(_SeqOCR())
+        # Simulate swapped landscape dimensions slipping into gesture
+        runner.gesture.screen_width = 896
+        runner.gesture.screen_height = 414
+
+        def _on_tap(x, y, dwell_ms=60):
+            # Must tap portrait Shorts tab (~0.391*414=162, ~0.949*896=850), NOT middle of Home (269, 388)
+            if 135 <= x <= 190 and 820 <= y <= 880:
+                state_box["on_shorts"] = True
+            return True
+
+        wda.tap.side_effect = _on_tap
+        driver = get_driver("youtube")
+        self.assertTrue(driver.prepare_session_feed(runner))
+        self.assertEqual((runner.gesture.screen_width, runner.gesture.screen_height), (414, 896))
+        self.assertTrue(state_box["on_shorts"])
+
+    def test_youtube_search_seeding_falls_back_to_home_search_when_shorts_icon_hidden(self):
+        # Start on a Short whose top-right Search icon is hidden (like fail_20261128_171001_d738a3).
+        # Attempt 1 taps Shorts Search icon (0.812, 0.075) -> no effect.
+        # Attempt 2 taps Home tab (0.174, 0.949) then Home's permanent Search icon (0.932, 0.073) -> opens Search!
+        phase = {"stage": "short_no_icon"}
+        taps = []
+
+        class _SearchFlowOCR:
+            def extract_text(self, image):
+                st = phase["stage"]
+                if st == "short_no_icon":
+                    return "104k Share @lucie1380 Subscribe"
+                if st == "home":
+                    return "Premium Home Subs Music Shorts"
+                if st == "search_input":
+                    return "Search YouTube recent"
+                if st == "typed":
+                    return "Search YouTube паспорт ес по корням"
+                if st == "results":
+                    return "паспорт ес по корням All Shorts Unwatched Videos"
+                return "паспорт ес по корням 104k Share Subscribe"
+
+            def extract_header_text(self, image):
+                st = phase["stage"]
+                if st == "home":
+                    return "Premium"
+                if st == "search_input":
+                    return "Search YouTube"
+                if st == "typed":
+                    return "паспорт ес по корням"
+                if st == "results":
+                    return "паспорт ес по корням All Shorts"
+                if st == "search_video":
+                    return "паспорт ес по корням"
+                return ""
+
+            def extract_observations(self, image):
+                st = phase["stage"]
+                if st == "short_no_icon":
+                    return [
+                        ("104k", 0.910, 0.548, 0.09, 0.015),
+                        ("Share", 0.918, 0.751, 0.09, 0.014),
+                        ("Subscribe", 0.445, 0.802, 0.15, 0.013),
+                    ]
+                if st == "home":
+                    return [
+                        ("Premium", 0.198, 0.075, 0.17, 0.022),
+                        ("Home", 0.115, 0.126, 0.10, 0.015),
+                        ("Subs", 0.250, 0.126, 0.09, 0.015),
+                    ]
+                if st == "results":
+                    return [
+                        ("паспорт ес по корням", 0.35, 0.076, 0.40, 0.016),
+                        ("All", 0.08, 0.126, 0.05, 0.015),
+                        ("Shorts", 0.228, 0.126, 0.11, 0.015),
+                        ("Videos", 0.67, 0.126, 0.11, 0.015),
+                    ]
+                if st == "search_video":
+                    return [
+                        ("паспорт ес по корням", 0.35, 0.076, 0.40, 0.016),
+                        ("104k", 0.910, 0.548, 0.09, 0.015),
+                        ("Share", 0.918, 0.751, 0.09, 0.014),
+                        ("Subscribe", 0.445, 0.802, 0.15, 0.013),
+                    ]
+                return []
+
+        runner, wda, dm = _make_runner_with_mocks(_SearchFlowOCR())
+
+        def _on_tap(x, y, dwell_ms=60):
+            taps.append((x / 414.0, y / 896.0))
+            nx, ny = x / 414.0, y / 896.0
+            if phase["stage"] == "short_no_icon" and 0.10 <= nx <= 0.25 and 0.91 <= ny <= 0.98:
+                phase["stage"] = "home"
+            elif phase["stage"] == "home" and 0.89 <= nx <= 0.97 and 0.05 <= ny <= 0.10:
+                phase["stage"] = "search_input"
+            elif phase["stage"] == "results" and 0.26 <= ny <= 0.50:
+                phase["stage"] = "search_video"
+            elif phase["stage"] == "search_video" and 0.32 <= nx <= 0.46 and 0.91 <= ny <= 0.98:
+                phase["stage"] = "short_no_icon"
+            return True
+
+        def _on_send_keys(text):
+            if text == "\n":
+                phase["stage"] = "results"
+            else:
+                phase["stage"] = "typed"
+            return True
+
+        wda.tap.side_effect = _on_tap
+        wda.send_keys.side_effect = _on_send_keys
+
+        driver = get_driver("youtube")
+        ok = driver.perform_search_seeding(
+            runner.trainer,
+            client=wda,
+            gesture=runner.gesture,
+            term="паспорт ес по корням",
+            videos_to_watch=1,
+            dwell_min_sec=0.1,
+            dwell_max_sec=0.1,
+            device_manager=dm,
+            detector=runner.detector,
+        )
+        self.assertTrue(ok)
+        # Verify Home tab tap + Home top-right Search icon tap (~0.932, 0.073) happened
+        self.assertTrue(any(0.12 <= nx <= 0.24 and 0.92 <= ny <= 0.98 for nx, ny in taps))
+        self.assertTrue(any(0.90 <= nx <= 0.96 and 0.06 <= ny <= 0.09 for nx, ny in taps))
+
 
 if __name__ == "__main__":
     unittest.main()

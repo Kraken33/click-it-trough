@@ -29,6 +29,14 @@ class InstagramDriver(PlatformDriver):
         "search",
         "professional",
         "dashboard",
+        "for",
+        "you",
+        "friends",
+        "favorites",
+        "story",
+        "your",
+        "live",
+        "explore",
     }
 
     def is_feed_state(self, state: str) -> bool:
@@ -246,6 +254,9 @@ class InstagramDriver(PlatformDriver):
             if state == "search_video":
                 runner._broadcast_status("Backing out of Explore video to reach Reels tab...")
                 runner.gesture.tap_profile_back()
+            elif state == "story":
+                runner._broadcast_status("Closing Instagram Story overlay (top-right 'X')...")
+                runner.wda.tap(w * 0.94, h * 0.088)
             elif state == "profile" and not (markers and "profile_tab" in markers) and attempt % 2 == 1:
                 runner.gesture.tap_profile_back()
             else:
@@ -697,7 +708,55 @@ class InstagramDriver(PlatformDriver):
                     break
                 if should_stop():
                     return False
-                if attempt == 1 and initial_st == "search_video":
+                if attempt >= 2 and last_st == "ad_page":
+                    notify("Instagram in-app browser/ad page detected during Explore entry; closing...")
+                    close_coord = (
+                        detector.find_button_coordinate(
+                            last_captured_screen,
+                            r"^(done|fertig|готово|close|schließen|закрыть|cancel|abbrechen|x|×|✕)$",
+                            region=(0.0, 0.03, 1.0, 0.14),
+                        )
+                        if (detector is not None and last_captured_screen is not None)
+                        else None
+                    )
+                    if attempt == 2:
+                        if close_coord:
+                            client.tap(close_coord[0] * w, close_coord[1] * h)
+                        else:
+                            client.tap(w * 0.075, h * 0.078)
+                    else:
+                        drag_ok = (
+                            client.press_and_drag_with_velocity(
+                                w * 0.50,
+                                h * 0.09,
+                                w * 0.50,
+                                h * 0.85,
+                                velocity=2400.0,
+                                press_duration=0.02,
+                                hold_duration=0.0,
+                            )
+                            if hasattr(client, "press_and_drag_with_velocity")
+                            else False
+                        )
+                        if not drag_ok:
+                            client.tap(w * 0.075, h * 0.078)
+                    time.sleep(0.8)
+                    if device_manager and detector:
+                        post_close = _fresh_screen(device_manager)
+                        if post_close is not None:
+                            last_captured_screen = post_close
+                            last_st, _ = detector.detect_screen_state(post_close)
+                            if last_st == "search":
+                                search_opened = True
+                                search_page_screen = post_close
+                                break
+                            if last_st != "ad_page":
+                                if callable(getattr(gesture, "tap_explore_tab", None)):
+                                    gesture.tap_explore_tab()
+                                else:
+                                    ex, ey = self.profile.coords.explore_tab
+                                    client.tap(w * ex, h * ey)
+                elif attempt == 1 and initial_st == "search_video":
                     gesture.tap_profile_back()
                 elif attempt >= 2 and last_st == "search_video":
                     if callable(getattr(gesture, "swipe_back_edge", None)):
@@ -1144,8 +1203,42 @@ class InstagramDriver(PlatformDriver):
     def detect_profile_handle(
         self, switcher: Any, observations: List[Tuple[str, float, float, float, float]]
     ) -> Optional[str]:
-        """Instagram displays the active handle at top-left without an '@' prefix."""
+        """
+        Instagram displays the active handle at top-left without an '@' prefix,
+        ONLY on the Profile screen. Rejects Home/Reels/Explore/Story screens so
+        AccountSwitcher navigates to the Profile tab first.
+        """
         from ...engine.account_switcher import normalize_handle
+
+        joined = " ".join(str(t or "").strip().lower() for t, *_ in observations)
+        non_profile_cues = (
+            "your story",
+            "for you",
+            "suggested for you",
+            "send message",
+            "original audio",
+            "watch more reels",
+        )
+        if any(cue in joined for cue in non_profile_cues):
+            return None
+        if re.search(r"\b(instagram|reels|friends)\b", joined) and not re.search(
+            r"\b(edit profile|share profile|professional dashboard)\b", joined
+        ):
+            return None
+
+        profile_cues = (
+            "edit profile",
+            "share profile",
+            "professional dashboard",
+            "followers",
+            "following",
+            "posts",
+            "profil bearbeiten",
+            "редактировать профиль",
+            "редагувати профіль",
+        )
+        if not any(cue in joined for cue in profile_cues):
+            return None
 
         for text, cx, cy, _bw, _bh in observations:
             if not (0.04 <= float(cy) <= 0.115 and 0.04 <= float(cx) <= 0.65):

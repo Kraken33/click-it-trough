@@ -211,7 +211,7 @@ def build_instagram_visual_verifier(templates_dir: Optional[str] = None) -> Visu
         PageSignature(
             state="keyboard",
             probes=[kb_grid],
-            veto_probes=[bottom_nav_any, comment_pill, heart_tmpl, horiz_action],
+            veto_probes=[bottom_nav_any, comment_pill, heart_tmpl, horiz_action, white_webview],
             min_score=0.70,
         ),
         PageSignature(

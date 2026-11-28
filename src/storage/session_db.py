@@ -73,6 +73,20 @@ class SessionDatabase:
             acct_cols = {row["name"] for row in cursor.fetchall()}
             if "platform" not in acct_cols:
                 cursor.execute("ALTER TABLE accounts ADD COLUMN platform TEXT DEFAULT 'tiktok';")
+            if "seed_profile_id" not in acct_cols:
+                cursor.execute("ALTER TABLE accounts ADD COLUMN seed_profile_id TEXT DEFAULT '';")
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS seed_profiles (
+                    profile_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    seed_terms TEXT DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_seed_profiles_name ON seed_profiles(name);")
 
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -210,6 +224,7 @@ class SessionDatabase:
         a = dict(row)
         a["enabled"] = bool(a.get("enabled", 1))
         a["platform"] = normalize_platform(a.get("platform"))
+        a["seed_profile_id"] = str(a.get("seed_profile_id") or "")
         try:
             parsed = json.loads(a.get("config_overrides") or "{}")
             a["config_overrides"] = parsed if isinstance(parsed, dict) else {}
@@ -315,9 +330,11 @@ class SessionDatabase:
         account_id: Optional[str] = None,
         sort_order: Optional[int] = None,
         platform: str = "tiktok",
+        seed_profile_id: str = "",
     ) -> Dict[str, Any]:
         clean_handle = (handle or "").strip().lstrip("@")
         clean_platform = normalize_platform(platform)
+        clean_seed_profile_id = str(seed_profile_id or "").strip()
         if not account_id:
             slug = re.sub(r"[^a-zA-Z0-9]+", "_", clean_handle.lower()).strip("_")[:16] or "acct"
             account_id = f"acc_{slug}_{uuid.uuid4().hex[:6]}"
@@ -335,9 +352,9 @@ class SessionDatabase:
             conn.execute(
                 """
                 INSERT INTO accounts (
-                    account_id, device_id, handle, display_name, platform, config_overrides,
+                    account_id, device_id, handle, display_name, platform, seed_profile_id, config_overrides,
                     enabled, sort_order, last_warmed_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
                 """,
                 (
                     account_id,
@@ -345,6 +362,7 @@ class SessionDatabase:
                     clean_handle,
                     display_name or clean_handle,
                     clean_platform,
+                    clean_seed_profile_id,
                     overrides_json,
                     1 if enabled else 0,
                     int(sort_order),
@@ -389,7 +407,7 @@ class SessionDatabase:
         if not existing:
             return None
 
-        allowed = {"handle", "display_name", "platform", "config_overrides", "enabled", "sort_order", "last_warmed_at", "device_id"}
+        allowed = {"handle", "display_name", "platform", "seed_profile_id", "config_overrides", "enabled", "sort_order", "last_warmed_at", "device_id"}
         updates = []
         params: List[Any] = []
         for k, v in fields.items():
@@ -399,6 +417,8 @@ class SessionDatabase:
                 v = str(v).strip().lstrip("@")
             elif k == "platform":
                 v = normalize_platform(str(v))
+            elif k == "seed_profile_id":
+                v = str(v).strip()
             elif k == "config_overrides":
                 v = json.dumps(v if isinstance(v, dict) else {})
             elif k == "enabled":
@@ -444,6 +464,235 @@ class SessionDatabase:
         except Exception as e:
             logger.error(f"Error deleting account {account_id}: {e}")
             return False
+
+    # ------------------------------------------------------------------
+    # Seed Search Profiles Management
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_seed_terms(terms: Optional[List[Any]]) -> List[str]:
+        if not isinstance(terms, list):
+            return []
+        cleaned: List[str] = []
+        seen: set = set()
+        for raw in terms:
+            val = str(raw or "").strip()
+            if not val:
+                continue
+            key = val.lower()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(val)
+        return cleaned
+
+    @staticmethod
+    def _row_to_seed_profile(
+        row: sqlite3.Row,
+        assigned_account_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        p = dict(row)
+        try:
+            parsed = json.loads(p.get("seed_terms") or "[]")
+            p["seed_terms"] = parsed if isinstance(parsed, list) else []
+        except Exception:
+            p["seed_terms"] = []
+        p["description"] = str(p.get("description") or "")
+        assigned = list(assigned_account_ids or [])
+        p["assigned_account_ids"] = assigned
+        p["account_count"] = len(assigned)
+        return p
+
+    def create_seed_profile(
+        self,
+        name: str,
+        seed_terms: Optional[List[str]] = None,
+        description: str = "",
+        profile_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("Seed profile name is required")
+        clean_desc = str(description or "").strip()
+        clean_terms = self._normalize_seed_terms(seed_terms)
+        if not profile_id:
+            slug = re.sub(r"[^a-zA-Z0-9]+", "_", clean_name.lower()).strip("_")[:20] or "profile"
+            profile_id = f"sp_{slug}_{uuid.uuid4().hex[:6]}"
+        now = datetime.now().isoformat()
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO seed_profiles (profile_id, name, description, seed_terms, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (profile_id, clean_name, clean_desc, json.dumps(clean_terms), now, now),
+            )
+            conn.commit()
+        return self.get_seed_profile(profile_id) or {}
+
+    def get_seed_profiles(self) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            acct_rows = conn.execute(
+                "SELECT account_id, seed_profile_id FROM accounts WHERE COALESCE(seed_profile_id, '') != '' ORDER BY sort_order ASC, created_at ASC"
+            ).fetchall()
+            assigned_map: Dict[str, List[str]] = {}
+            for ar in acct_rows:
+                pid = str(ar["seed_profile_id"] or "")
+                if pid:
+                    assigned_map.setdefault(pid, []).append(str(ar["account_id"]))
+
+            rows = conn.execute(
+                "SELECT * FROM seed_profiles ORDER BY name COLLATE NOCASE ASC, created_at ASC"
+            ).fetchall()
+            return [
+                self._row_to_seed_profile(r, assigned_account_ids=assigned_map.get(r["profile_id"], []))
+                for r in rows
+            ]
+
+    def get_seed_profile(self, profile_id: str) -> Optional[Dict[str, Any]]:
+        pid = str(profile_id or "").strip()
+        if not pid:
+            return None
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM seed_profiles WHERE profile_id = ?",
+                (pid,),
+            ).fetchone()
+            if not row:
+                return None
+            acct_rows = conn.execute(
+                "SELECT account_id FROM accounts WHERE seed_profile_id = ? ORDER BY sort_order ASC, created_at ASC",
+                (pid,),
+            ).fetchall()
+            assigned = [str(r["account_id"]) for r in acct_rows]
+            return self._row_to_seed_profile(row, assigned_account_ids=assigned)
+
+    def update_seed_profile(
+        self,
+        profile_id: str,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        seed_terms: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        existing = self.get_seed_profile(profile_id)
+        if not existing:
+            return None
+        updates: List[str] = []
+        params: List[Any] = []
+        if name is not None:
+            clean_name = str(name).strip()
+            if not clean_name:
+                raise ValueError("Seed profile name cannot be empty")
+            updates.append("name = ?")
+            params.append(clean_name)
+        if description is not None:
+            updates.append("description = ?")
+            params.append(str(description).strip())
+        if seed_terms is not None:
+            updates.append("seed_terms = ?")
+            params.append(json.dumps(self._normalize_seed_terms(seed_terms)))
+        if updates:
+            updates.append("updated_at = ?")
+            params.append(datetime.now().isoformat())
+            params.append(profile_id)
+            with self._get_connection() as conn:
+                conn.execute(f"UPDATE seed_profiles SET {', '.join(updates)} WHERE profile_id = ?", params)
+                conn.commit()
+        return self.get_seed_profile(profile_id)
+
+    def delete_seed_profile(
+        self,
+        profile_id: str,
+        keep_seeds_on_accounts: bool = False,
+    ) -> Tuple[bool, List[str]]:
+        existing = self.get_seed_profile(profile_id)
+        if not existing:
+            return False, []
+        affected_ids: List[str] = []
+        now = datetime.now().isoformat()
+        profile_terms = list(existing.get("seed_terms") or [])
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT account_id, config_overrides FROM accounts WHERE seed_profile_id = ?",
+                    (profile_id,),
+                ).fetchall()
+                for row in rows:
+                    aid = str(row["account_id"])
+                    affected_ids.append(aid)
+                    if keep_seeds_on_accounts:
+                        try:
+                            ov = json.loads(row["config_overrides"] or "{}")
+                            if not isinstance(ov, dict):
+                                ov = {}
+                        except Exception:
+                            ov = {}
+                        niche_ov = dict(ov.get("niche") or {}) if isinstance(ov.get("niche"), dict) else {}
+                        niche_ov["seed_terms"] = list(profile_terms)
+                        ov["niche"] = niche_ov
+                        conn.execute(
+                            "UPDATE accounts SET seed_profile_id = '', config_overrides = ?, updated_at = ? WHERE account_id = ?",
+                            (json.dumps(ov), now, aid),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE accounts SET seed_profile_id = '', updated_at = ? WHERE account_id = ?",
+                            (now, aid),
+                        )
+                conn.execute("DELETE FROM seed_profiles WHERE profile_id = ?", (profile_id,))
+                conn.commit()
+            return True, affected_ids
+        except Exception as e:
+            logger.error(f"Error deleting seed profile {profile_id}: {e}")
+            return False, []
+
+    def get_accounts_by_seed_profile(self, profile_id: str) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM accounts WHERE seed_profile_id = ? ORDER BY device_id ASC, sort_order ASC, created_at ASC",
+                (profile_id,),
+            ).fetchall()
+            return [self._row_to_account(r) for r in rows]
+
+    def set_seed_profile_accounts(
+        self,
+        profile_id: str,
+        account_ids: List[str],
+    ) -> Dict[str, List[str]]:
+        if not self.get_seed_profile(profile_id):
+            raise KeyError(f"Seed profile not found: {profile_id}")
+        wanted = {str(aid).strip() for aid in (account_ids or []) if str(aid).strip()}
+        now = datetime.now().isoformat()
+        assigned: List[str] = []
+        unassigned: List[str] = []
+
+        with self._get_connection() as conn:
+            cur_rows = conn.execute(
+                "SELECT account_id FROM accounts WHERE seed_profile_id = ?",
+                (profile_id,),
+            ).fetchall()
+            currently_linked = {str(r["account_id"]) for r in cur_rows}
+
+            to_unlink = sorted(currently_linked - wanted)
+            for aid in to_unlink:
+                conn.execute(
+                    "UPDATE accounts SET seed_profile_id = '', updated_at = ? WHERE account_id = ?",
+                    (now, aid),
+                )
+                unassigned.append(aid)
+
+            to_link = sorted(wanted - currently_linked)
+            for aid in to_link:
+                cur = conn.execute(
+                    "UPDATE accounts SET seed_profile_id = ?, updated_at = ? WHERE account_id = ?",
+                    (profile_id, now, aid),
+                )
+                if cur.rowcount > 0:
+                    assigned.append(aid)
+
+            conn.commit()
+
+        affected = sorted(set(assigned) | set(unassigned))
+        return {"assigned": assigned, "unassigned": unassigned, "affected": affected}
 
     def create_session(
         self,

@@ -4,7 +4,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
-from ..bridge.wda_client import WDAClient
+from ..bridge.wda_client import WDAClient, normalize_portrait_size
 from ..platforms.base import normalize_platform
 from ..platforms.registry import resolve_platform_coords
 
@@ -28,13 +28,21 @@ class BiometricGestureEngine:
         platform_coords: Optional[Dict[str, Any]] = None,
     ):
         self.client = client
-        self.screen_width = screen_width
-        self.screen_height = screen_height
+        pw, ph = normalize_portrait_size(screen_width, screen_height)
+        self.screen_width = pw
+        self.screen_height = ph
         self.handedness = handedness.lower()
         self.curve_deviation_px = curve_deviation_px
         self.jitter_intensity_px = jitter_intensity_px
         self.platform = normalize_platform(platform)
         self.coords = resolve_platform_coords(self.platform, platform_coords)
+
+    def set_screen_size(self, width: int, height: int) -> Tuple[int, int]:
+        """Updates screen dimensions while enforcing portrait orientation (width <= height)."""
+        pw, ph = normalize_portrait_size(width, height)
+        self.screen_width = pw
+        self.screen_height = ph
+        return pw, ph
 
     def set_platform(
         self, platform: str, platform_coords: Optional[Dict[str, Any]] = None

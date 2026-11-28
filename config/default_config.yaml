@@ -111,49 +111,22 @@ niche:
   - startup productivity
   - digital product building
   target_keywords:
-  - kukirin
-  - ausom
-  - lonnyo
-  - vesc
-  - electricscooter
-  - hyperscooter
-  - pevlifestyle
-  - escooterride
-  - scootertok
-  - vescproject
-  - diypev
-  - diyescooter
-  - customescooter
-  - scootertuning
-  - kukiring3pro
-  - escootermod
-  - pevmods
-  - fastescooter
-  - speedrun
-  - toprun
-  - kukiring4
-  - ausomgallop
-  - povride
-  - pevracing
-  - electricmobility
-  - vsett
-  - flipsky
-  - nami
-  - dualtron
-  - ninebot
-  - teverun
-  - minimotors
-  - rovoron
-  - segway
-  - trottinetteelectrique
-  - psettings
-  - zt3
-  - kaabo
-  - inmotion
-  - starkvarg
-  - escooterlife
-  - fieldweakening
-  - bms
+  - ai
+  - aitools
+  - coding
+  - saas
+  - startup
+  - indiehacker
+  - buildinpublic
+  - appdesign
+  - webdev
+  - automation
+  - nocode
+  - software
+  - productivity
+  - creator
+  - tech
+  - uiux
   seed_videos_min: 6
   seed_videos_max: 12
   seed_video_dwell_min_sec: 9
@@ -291,10 +264,12 @@ platforms:
   youtube:
     bundle_id: com.google.ios.youtube
     coords:
-      shorts_tab_x: 0.3
-      shorts_tab_y: 0.938
-      profile_tab_x: 0.893
-      profile_tab_y: 0.938
+      home_tab_x: 0.174
+      home_tab_y: 0.949
+      shorts_tab_x: 0.391
+      shorts_tab_y: 0.949
+      profile_tab_x: 0.826
+      profile_tab_y: 0.949
       search_icon_x: 0.812
       search_icon_y: 0.075
     safety:

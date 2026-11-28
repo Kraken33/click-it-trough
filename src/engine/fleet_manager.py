@@ -281,6 +281,20 @@ class FleetManager:
 
         acct_overrides = (acct.get("config_overrides") or {}) if acct else {}
         eff = deep_merge(eff, acct_overrides)
+        if (
+            isinstance(acct_overrides.get("scheduler"), dict)
+            and "windows" in acct_overrides["scheduler"]
+            and isinstance(acct_overrides["scheduler"]["windows"], dict)
+        ):
+            eff.setdefault("scheduler", {})
+            eff["scheduler"]["windows"] = copy.deepcopy(acct_overrides["scheduler"]["windows"])
+
+        seed_profile_id = str(acct.get("seed_profile_id") or "").strip() if acct else ""
+        if seed_profile_id and hasattr(self.db, "get_seed_profile"):
+            profile = self.db.get_seed_profile(seed_profile_id)
+            if isinstance(profile, dict):
+                eff.setdefault("niche", {})
+                eff["niche"]["seed_terms"] = list(profile.get("seed_terms") or [])
 
         eff.setdefault("device", {})
         eff["device"]["platform"] = platform
@@ -331,6 +345,35 @@ class FleetManager:
         worker.switcher.detector = worker.runner.detector
         return worker
 
+    def refresh_workers_for_accounts(self, account_ids: List[str]) -> int:
+        """
+        Recomputes effective config and updates live runner & scheduler for any
+        worker whose current account_id is in account_ids.
+        """
+        wanted = {str(aid) for aid in (account_ids or []) if aid}
+        if not wanted:
+            return 0
+        refreshed = 0
+        affected_device_ids: set = set()
+        for aid in wanted:
+            acct = self.db.get_account(aid)
+            if acct and acct.get("device_id"):
+                affected_device_ids.add(acct["device_id"])
+
+        for did, worker in list(self.workers.items()):
+            cur_aid = getattr(worker.runner, "account_id", "")
+            if cur_aid and cur_aid in wanted:
+                eff = self.get_effective_config(cur_aid, device_id=did)
+                dev = self.db.get_device(did)
+                if dev and dev.get("wda_url"):
+                    eff.setdefault("device", {})
+                    eff["device"]["wda_url"] = dev["wda_url"]
+                worker.runner.update_config(eff)
+                refreshed += 1
+            if did in affected_device_ids or (cur_aid and cur_aid in wanted):
+                worker.scheduler.invalidate_plan()
+        return refreshed
+
     def _has_real_devices(self, devices: Optional[List[Dict[str, Any]]] = None) -> bool:
         devs = devices if devices is not None else self.db.get_devices()
         return any(d.get("device_id") != "default" for d in devs)
@@ -367,6 +410,7 @@ class FleetManager:
                 and len(default_accts) == 1
                 and default_accts[0]["account_id"] == "default"
                 and not (default_accts[0].get("config_overrides"))
+                and not (default_accts[0].get("seed_profile_id"))
             )
             if is_unused_placeholder and self._default_runner is None:
                 self.remove_worker("default")
@@ -394,6 +438,8 @@ class FleetManager:
             sz = dev.get("screen_size") or {}
             sw = int(sz.get("width") or existing.get(udid, {}).get("screen_width", 393))
             sh = int(sz.get("height") or existing.get(udid, {}).get("screen_height", 852))
+            if sw > sh > 0:
+                sw, sh = sh, sw
 
             saved = self.db.upsert_device(
                 device_id=udid,
@@ -435,6 +481,14 @@ class FleetManager:
 
         devices = self.db.get_devices()
         has_real = self._has_real_devices(devices)
+        seed_profile_map: Dict[str, Dict[str, Any]] = {}
+        if hasattr(self.db, "get_seed_profiles"):
+            try:
+                for sp in self.db.get_seed_profiles() or []:
+                    if isinstance(sp, dict) and sp.get("profile_id"):
+                        seed_profile_map[sp["profile_id"]] = sp
+            except Exception:
+                seed_profile_map = {}
         enriched: List[Dict[str, Any]] = []
         for dev in devices:
             did = dev["device_id"]
@@ -453,6 +507,10 @@ class FleetManager:
             accounts = self.db.get_accounts(did)
             for acct in accounts:
                 acct["today_usage"] = self.db.get_today_usage(account_id=acct["account_id"])
+                sp_id = str(acct.get("seed_profile_id") or "")
+                sp_obj = seed_profile_map.get(sp_id) if sp_id else None
+                acct["seed_profile_name"] = sp_obj["name"] if sp_obj else ""
+                acct["seed_profile_seed_count"] = len(sp_obj.get("seed_terms") or []) if sp_obj else 0
                 eff_cfg = self.get_effective_config(acct["account_id"])
                 acct["daily_limits"] = {
                     "max_daily_videos": eff_cfg.get("safety", {}).get("max_daily_videos", 150),

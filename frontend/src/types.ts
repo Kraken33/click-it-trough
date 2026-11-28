@@ -193,12 +193,26 @@ export interface DeviceStatus {
   screen_size: { width: number; height: number } | null;
 }
 
+export interface SeedProfile {
+  profile_id: string;
+  name: string;
+  description: string;
+  seed_terms: string[];
+  account_count: number;
+  assigned_account_ids: string[];
+  created_at: string;
+  updated_at: string;
+}
+
 export interface AccountProfile {
   account_id: string;
   device_id: string;
   handle: string;
   display_name: string;
   platform?: Platform;
+  seed_profile_id?: string;
+  seed_profile_name?: string;
+  seed_profile_seed_count?: number;
   config_overrides: Record<string, any>;
   enabled: boolean;
   sort_order: number;

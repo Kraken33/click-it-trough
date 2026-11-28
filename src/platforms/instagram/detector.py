@@ -570,6 +570,31 @@ class InstagramScreenDetector(ScreenDetector):
 
         return False, []
 
+    def _has_reels_bottom_nav(self, screen_image: Optional[Image.Image]) -> bool:
+        """
+        Fast pixel check (~1ms) for Instagram's 5-tab bottom navigation bar with the Reels tab active.
+        Distinguishes a Reels-tab video/Ad (where 'Reels | Friends' header may be hidden) from an
+        Explore/Search full-screen Reel ('search_video'), which hides the 5-tab bar.
+        """
+        if screen_image is None:
+            return False
+        try:
+            from ...vision.visual_verifier import FrameView, LayoutProbe
+
+            probe = getattr(self, "_reels_bottom_nav_probe", None)
+            if probe is None:
+                probe = LayoutProbe(
+                    name="bottom_nav_5_reels",
+                    kind="bottom_nav_5",
+                    region=(0.0, 0.905, 1.0, 0.968),
+                    params={"expected_active_tab": 1},
+                )
+                self._reels_bottom_nav_probe = probe
+            res = probe.evaluate(FrameView(screen_image))
+            return bool(res.passed)
+        except Exception:
+            return False
+
     def is_search_video_open(self, screen_image: Image.Image, text: Optional[str] = None) -> Tuple[bool, List[str]]:
         """Detects a full-screen Reel opened from Explore or Search results."""
         raw_text = text.lower() if text is not None else self.ocr.extract_text(screen_image).lower()
@@ -614,6 +639,8 @@ class InstagramScreenDetector(ScreenDetector):
             or (bool(metrics) and (has_explore_header or has_reel_overlay))
         )
         if is_fullscreen_reel:
+            if not has_comment_bar and not has_explore_header and self._has_reels_bottom_nav(screen_image):
+                return False, []
             return True, ["search_reel_active"]
 
         return False, []
@@ -867,8 +894,14 @@ class InstagramScreenDetector(ScreenDetector):
 
     def is_story_open(self, screen_image: Image.Image, text: Optional[str] = None) -> Tuple[bool, List[str]]:
         raw_text = text.lower() if text is not None else self.ocr.extract_text(screen_image).lower()
-        if re.search(r"\bsend message\b", raw_text) and re.search(r"\b\d+[hm]\b", raw_text) and not re.search(r"\breels\b", raw_text):
-            return True, ["ig_story_viewer"]
+        if re.search(r"\bsend message\b", raw_text) and not re.search(r"\breels\b", raw_text):
+            if re.search(r"\b\d+[hm]\b", raw_text):
+                return True, ["ig_story_viewer"]
+            # Sponsored / Ad stories omit the '2h'/'5m' age token and show 'Ad'/'Sponsored' next to 'Send message...'
+            if re.search(r"\b(ad|sponsored|learn more|shop now|install)\b", raw_text) and not re.search(
+                r"\b(messages|primary|general|requests|inbox)\b", raw_text
+            ):
+                return True, ["ig_story_ad_viewer"]
         return False, []
 
     def is_feed_navigation_visible(self, screen_image: Image.Image, text: Optional[str] = None) -> bool:

@@ -18,6 +18,7 @@ import type {
   FailureReportItem,
   FailureReportSummary,
 } from '../types';
+import { useConfirm } from './ui/ConfirmDialog';
 
 interface FailureReportsPanelProps {
   selectedDeviceId: string;
@@ -61,6 +62,8 @@ export function FailureReportsPanel({
   const [copiedMd, setCopiedMd] = useState<boolean>(false);
   const [resolutionNote, setResolutionNote] = useState<string>('');
   const [isUpdatingResolution, setIsUpdatingResolution] = useState<boolean>(false);
+  const [isClearingAll, setIsClearingAll] = useState<boolean>(false);
+  const confirmDialog = useConfirm();
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
 
@@ -208,6 +211,34 @@ export function FailureReportsPanel({
     }
   };
 
+  const clearAll = async () => {
+    if (summary.total === 0 && failures.length === 0) return;
+    const ok = await confirmDialog({
+      title: `Clear all ${summary.total || failures.length} diagnostic report(s)?`,
+      description: 'All captured screenshots and diagnostic logs will be permanently deleted.',
+      confirmLabel: 'Clear All',
+      tone: 'danger',
+    });
+    if (!ok) {
+      return;
+    }
+    setIsClearingAll(true);
+    try {
+      const res = await fetch('/api/failures?resolved_only=false', { method: 'DELETE' });
+      if (res.ok) {
+        if (selectedDetail) {
+          dialogRef.current?.close();
+          setSelectedDetail(null);
+        }
+        await fetchFailures();
+      }
+    } catch (e) {
+      console.error('Failed to clear all failures', e);
+    } finally {
+      setIsClearingAll(false);
+    }
+  };
+
   const copyMarkdown = async () => {
     if (!selectedDetail?.markdown_report) return;
     try {
@@ -300,6 +331,14 @@ export function FailureReportsPanel({
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-gray-950 border border-gray-800 text-gray-300 hover:text-white hover:border-gray-700 transition"
           >
             <Trash2 className="w-3.5 h-3.5 text-gray-400" /> Clear Resolved
+          </button>
+          <button
+            type="button"
+            onClick={clearAll}
+            disabled={isClearingAll || (summary.total === 0 && failures.length === 0)}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-red-500/10 border border-red-500/30 text-red-300 hover:bg-red-500/20 hover:text-red-200 transition disabled:opacity-40 disabled:pointer-events-none"
+          >
+            <Trash2 className="w-3.5 h-3.5 text-red-400" /> {isClearingAll ? 'Clearing...' : 'Clear all'}
           </button>
           <button
             type="button"

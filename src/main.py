@@ -202,6 +202,7 @@ def warm(
     account_handle = (account or "").strip().lstrip("@")
     resolved_platform = normalize_platform(platform) if platform else "tiktok"
     acct_overrides = {}
+    acct_seed_profile_id = ""
     if account_handle:
         for acct in db.get_accounts(device_id):
             if acct.get("handle", "").lower() == account_handle.lower():
@@ -209,6 +210,7 @@ def warm(
                 if not platform:
                     resolved_platform = normalize_platform(acct.get("platform"))
                 acct_overrides = acct.get("config_overrides") or {}
+                acct_seed_profile_id = str(acct.get("seed_profile_id") or "").strip()
                 break
 
     driver = get_driver(resolved_platform)
@@ -221,6 +223,11 @@ def warm(
                 cfg = deep_merge(cfg, {section: plat_yaml[section]})
     if acct_overrides:
         cfg = deep_merge(cfg, acct_overrides)
+    if acct_seed_profile_id:
+        sp = db.get_seed_profile(acct_seed_profile_id)
+        if sp is not None:
+            cfg.setdefault("niche", {})
+            cfg["niche"]["seed_terms"] = list(sp.get("seed_terms") or [])
     cfg.setdefault("device", {})
     cfg["device"]["platform"] = resolved_platform
     if resolved_platform != "tiktok" and cfg["device"].get("bundle_id") in (None, "", "com.zhiliaoapp.musically"):

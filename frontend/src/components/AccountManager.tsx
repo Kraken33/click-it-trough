@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   ArrowLeftRight,
+  BookMarked,
   CheckCircle2,
   Layers,
   Plus,
@@ -9,17 +10,25 @@ import {
   User,
   XCircle,
 } from 'lucide-react';
-import type { AccountProfile, DeviceRecord, Platform } from '../types';
+import type { AccountProfile, DeviceRecord, Platform, SeedProfile } from '../types';
 import { ALL_PLATFORMS, getPlatformMeta, normalizePlatform } from '../utils/platform';
+import { useConfirm } from './ui/ConfirmDialog';
 
 interface AccountManagerProps {
   device: DeviceRecord;
   selectedAccountId: string;
+  seedProfiles: SeedProfile[];
   switchingAccountId: string | null;
   switchFeedback: { ok: boolean; msg: string } | null;
   onSelectAccount: (accountId: string) => void;
   onSwitchNow: (accountId: string) => void;
-  onAddAccount: (handle: string, displayName: string, platform: Platform, cloneFromId?: string) => Promise<void>;
+  onAddAccount: (
+    handle: string,
+    displayName: string,
+    platform: Platform,
+    cloneFromId?: string,
+    seedProfileId?: string
+  ) => Promise<void>;
   onToggleAccountEnabled: (account: AccountProfile) => void;
   onDeleteAccount: (accountId: string) => void;
   onRunAllSequentially: () => void;
@@ -28,6 +37,7 @@ interface AccountManagerProps {
 export function AccountManager({
   device,
   selectedAccountId,
+  seedProfiles,
   switchingAccountId,
   switchFeedback,
   onSelectAccount,
@@ -43,7 +53,9 @@ export function AccountManager({
   const [newPlatform, setNewPlatform] = useState<Platform>('tiktok');
   const [platformFilter, setPlatformFilter] = useState<'all' | Platform>('all');
   const [cloneFromId, setCloneFromId] = useState('');
+  const [newSeedProfileId, setNewSeedProfileId] = useState('');
   const [isCreating, setIsCreating] = useState(false);
+  const confirmDialog = useConfirm();
 
   const selectedAcct = device.accounts.find((a) => a.account_id === selectedAccountId) || device.accounts[0];
   const isDeviceBusy = device.session?.state === 'RUNNING' || device.session?.state === 'PAUSED' || Boolean(device.batch?.active);
@@ -59,10 +71,17 @@ export function AccountManager({
     if (!newHandle.trim()) return;
     setIsCreating(true);
     try {
-      await onAddAccount(newHandle.trim(), newDisplayName.trim(), newPlatform, cloneFromId || undefined);
+      await onAddAccount(
+        newHandle.trim(),
+        newDisplayName.trim(),
+        newPlatform,
+        cloneFromId || undefined,
+        newSeedProfileId || undefined
+      );
       setNewHandle('');
       setNewDisplayName('');
       setCloneFromId('');
+      setNewSeedProfileId('');
       setShowAddForm(false);
     } finally {
       setIsCreating(false);
@@ -70,7 +89,7 @@ export function AccountManager({
   };
 
   return (
-    <div className="bg-[#12131a] border border-gray-800 rounded-2xl p-4 space-y-3">
+    <div className="bg-[#10121b] border border-white/8 rounded-2xl p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 flex-wrap">
           <User className="w-4 h-4 text-cyan-400" />
@@ -169,6 +188,15 @@ export function AccountManager({
                   Active
                 </span>
               )}
+              {acct.seed_profile_id && acct.seed_profile_name && (
+                <span
+                  title={`Linked Seed Search Profile: ${acct.seed_profile_name} (${acct.seed_profile_seed_count ?? 0} seeds)`}
+                  className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 text-[10px] font-medium inline-flex items-center gap-1 max-w-[130px] truncate"
+                >
+                  <BookMarked className="w-2.5 h-2.5 flex-shrink-0" />
+                  <span className="truncate">{acct.seed_profile_name}</span>
+                </span>
+              )}
               {acct.warming_stage && (
                 <span
                   title={`${acct.warming_stage.label} (${acct.warming_stage.completed_sessions} completed sessions)`}
@@ -209,14 +237,20 @@ export function AccountManager({
 
               {device.accounts.length > 1 && (
                 <button
-                  onClick={(e) => {
+                  onClick={async (e) => {
                     e.stopPropagation();
-                    if (confirm(`Delete account profile @${acct.handle}?`)) {
+                    const ok = await confirmDialog({
+                      title: `Delete @${acct.handle}?`,
+                      description: 'This removes the account profile and its custom settings from this iPhone.',
+                      confirmLabel: 'Delete Account',
+                      tone: 'danger',
+                    });
+                    if (ok) {
                       onDeleteAccount(acct.account_id);
                     }
                   }}
                   title="Delete account profile"
-                  className="text-gray-500 hover:text-rose-400 transition"
+                  className="text-slate-500 hover:text-rose-400 transition cursor-pointer"
                 >
                   <Trash2 className="w-3 h-3" />
                 </button>
@@ -256,7 +290,7 @@ export function AccountManager({
 
       {/* Add Account Form */}
       {showAddForm && (
-        <form onSubmit={handleCreate} className="p-3 rounded-xl bg-gray-900/90 border border-gray-800 grid grid-cols-1 sm:grid-cols-5 gap-2">
+        <form onSubmit={handleCreate} className="p-3 rounded-xl bg-gray-900/90 border border-gray-800 grid grid-cols-1 sm:grid-cols-6 gap-2">
           <select
             value={newPlatform}
             onChange={(e) => {
@@ -285,6 +319,19 @@ export function AccountManager({
             placeholder="Display label (optional)"
             className="bg-black/50 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-pink-500"
           />
+          <select
+            value={newSeedProfileId}
+            onChange={(e) => setNewSeedProfileId(e.target.value)}
+            className="bg-black/50 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-indigo-200 outline-none focus:border-indigo-500"
+            title="Optional Seed Search Profile to link to this account"
+          >
+            <option value="">Global / Default Seeds</option>
+            {seedProfiles.map((sp) => (
+              <option key={sp.profile_id} value={sp.profile_id}>
+                Profile: {sp.name} ({sp.seed_terms.length})
+              </option>
+            ))}
+          </select>
           <select
             value={cloneFromId}
             onChange={(e) => setCloneFromId(e.target.value)}

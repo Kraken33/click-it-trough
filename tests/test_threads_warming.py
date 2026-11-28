@@ -215,6 +215,22 @@ class TestThreadsWarming(unittest.TestCase):
         det_pop = ThreadsScreenDetector(_StubOCR(text="Follow Visit profile", observations=obs_pop))
         self.assertEqual(det_pop.detect_screen_state(_blank_img())[0], "more_sheet")
 
+        # Feeds left-side drawer ('feed_switcher') recovery taps 'For you' (not bottom Home tab)
+        obs_feeds = [
+            ("Feeds", 0.1289, 0.0690, 0.1769, 0.0232),
+            ("For you", 0.1587, 0.3109, 0.1369, 0.0179),
+            ("Following", 0.1776, 0.3852, 0.1864, 0.0226),
+            ("Ghost posts", 0.1997, 0.4605, 0.2303, 0.0235),
+        ]
+        runner, wda, _dm = _make_runner_with_mocks(
+            _StubOCR(text="Feeds For you Following Ghost posts", observations=obs_feeds)
+        )
+        msg = runner.driver.recover_step_action(runner, "other_tab", ["feed_switcher"], _blank_img(), step=1)
+        self.assertIn("For you", msg or "")
+        tx, ty = wda.tap.call_args[0][0], wda.tap.call_args[0][1]
+        self.assertAlmostEqual(tx / 414.0, 0.1587, delta=0.02)
+        self.assertAlmostEqual(ty / 896.0, 0.3109, delta=0.02)
+
     def test_inline_plus_gutter_filter_ignores_quote_post_badges(self):
         img = _blank_img(size=(414, 896))
         draw = ImageDraw.Draw(img)
@@ -425,6 +441,135 @@ class TestThreadsWarming(unittest.TestCase):
         )
         self.assertEqual(switcher.detect_current_handle_from_observations(profile_obs), "edmos.io")
         self.assertEqual(switcher.find_profile_tab(profile_obs), (0.862, 0.938))
+
+    def test_threads_search_compact_top_pill_and_profile_drift_recovery(self):
+        """
+        Regression for fail_20261128_121934_823e02:
+        In Threads' compact Search layout, '<' and 'Q Search' sit on the same top bar (y≈0.074),
+        while y≈0.132 is the first suggested user profile ('dandapanillc').
+        """
+        driver = ThreadsDriver()
+        # 1) Compact header with OCR 'Search' at y=0.074: must tap y≈0.074 (not 0.132)
+        compact_obs = [
+            ("Q Search", 0.22, 0.074, 0.18, 0.022),
+            ("dandapanillc", 0.27, 0.136, 0.24, 0.018),
+            ("Dandapani", 0.25, 0.161, 0.19, 0.017),
+            ("Follow", 0.83, 0.146, 0.14, 0.020),
+        ]
+        det_compact = ThreadsScreenDetector(_StubOCR(text="Q Search dandapanillc Dandapani Follow", observations=compact_obs))
+        px, py = driver._find_search_pill_coord(_blank_img(), det_compact)
+        self.assertAlmostEqual(py, 0.074, places=3)
+        self.assertGreaterEqual(px, 0.25)
+
+        # 2) Expanded two-row header: must still pick the lower pill at y=0.132, not '< Search' title at y=0.074
+        expanded_obs = [
+            ("< Search", 0.19, 0.074, 0.30, 0.03),
+            ("Search", 0.15, 0.132, 0.17, 0.016),
+            ("Follow suggestions", 0.20, 0.18, 0.33, 0.017),
+        ]
+        det_expanded = ThreadsScreenDetector(_StubOCR(text="< Search Follow suggestions", observations=expanded_obs))
+        ex, ey = driver._find_search_pill_coord(_blank_img(), det_expanded)
+        self.assertAlmostEqual(ey, 0.132, places=3)
+        self.assertGreaterEqual(ex, 0.25)
+
+        # 3) Visual dark-pill fallback when OCR misses 'Search' text on compact header
+        from PIL import ImageDraw
+
+        compact_img = _blank_img()
+        draw = ImageDraw.Draw(compact_img)
+        draw.rectangle([int(414 * 0.12), int(896 * 0.052), int(414 * 0.95), int(896 * 0.098)], fill=(38, 38, 38))
+        det_no_text = ThreadsScreenDetector(_StubOCR(text="dandapanillc Follow", observations=[]))
+        vx, vy = driver._find_search_pill_coord(compact_img, det_no_text)
+        self.assertAlmostEqual(vy, 0.074, places=3)
+        self.assertAlmostEqual(vx, 0.45, places=2)
+
+        # 4) Drift recovery during Step 2: if attempt 1 accidentally opens a profile,
+        #    attempt 2 must tap '< Back' to return to Search and confirm the query.
+        stage = {"s": "feed"}
+        taps = []
+
+        class _DriftOCR:
+            def extract_text(self, _im):
+                s = stage["s"]
+                if s == "feed":
+                    return "@threads user1 2h"
+                if s == "search_compact":
+                    return "Q Search dandapanillc Dandapani 49,5K followers Follow"
+                if s == "profile":
+                    return "< Back Dandapani dandapanillc 49,5K followers Follow Message Threads Replies Media Reposts"
+                if s == "search_typed":
+                    return "JavaScript projects"
+                if s == "search_results":
+                    return "JavaScript projects Top posts Related profiles devuser 2d"
+                return "@threads"
+
+            def extract_header_text(self, _im):
+                return "JavaScript projects" if stage["s"] in ("search_typed", "search_results") else ""
+
+            def extract_observations(self, _im):
+                s = stage["s"]
+                if s == "feed":
+                    return [("@threads", 0.50, 0.074, 0.29, 0.03), ("user1 2h", 0.30, 0.22, 0.20, 0.02)]
+                if s == "search_compact":
+                    return compact_obs
+                if s == "profile":
+                    return [
+                        ("< Back", 0.11, 0.074, 0.14, 0.016),
+                        ("Dandapani", 0.19, 0.141, 0.29, 0.027),
+                        ("49,5K followers", 0.32, 0.236, 0.58, 0.019),
+                        ("Threads", 0.14, 0.648, 0.14, 0.015),
+                        ("Replies", 0.38, 0.649, 0.12, 0.016),
+                        ("Media", 0.61, 0.648, 0.11, 0.016),
+                        ("Reposts", 0.85, 0.649, 0.14, 0.018),
+                    ]
+                if s == "search_typed":
+                    return [("<", 0.06, 0.074, 0.04, 0.02), ("JavaScript projects", 0.35, 0.074, 0.32, 0.016)]
+                if s == "search_results":
+                    return [
+                        ("JavaScript projects", 0.35, 0.078, 0.32, 0.016),
+                        ("Top posts v", 0.14, 0.138, 0.21, 0.018),
+                        ("devuser 2d", 0.30, 0.20, 0.22, 0.018),
+                    ]
+                return [("@threads", 0.50, 0.074, 0.29, 0.03), ("user1 2h", 0.30, 0.22, 0.20, 0.02)]
+
+        runner, wda, dm = _make_runner_with_mocks(_DriftOCR())
+        dm.get_screen.return_value = _blank_img()
+        first_search_tap = {"done": False}
+
+        def _tap_side_effect(x, y, **kwargs):
+            taps.append((x, y))
+            if stage["s"] == "feed" and x > 350 and y < 120:
+                stage["s"] = "search_compact"
+            elif stage["s"] == "search_compact" and y < 100 and not first_search_tap["done"]:
+                # Simulate unexpected drift onto a profile on attempt 1
+                first_search_tap["done"] = True
+                stage["s"] = "profile"
+            elif stage["s"] == "profile" and x < 100 and y < 120:
+                # '< Back' tapped by Step 2 recovery -> back to search landing
+                stage["s"] = "search_compact"
+            elif stage["s"] == "search_results" and x < 100 and y < 120:
+                stage["s"] = "feed"
+            return True
+
+        def _send_keys_side_effect(keys):
+            if "\n" in keys and stage["s"] == "search_typed":
+                stage["s"] = "search_results"
+            elif stage["s"] == "search_compact":
+                stage["s"] = "search_typed"
+            return True
+
+        wda.tap.side_effect = _tap_side_effect
+        wda.send_keys.side_effect = _send_keys_side_effect
+
+        ok = runner.trigger_search_seeding(
+            term="JavaScript projects",
+            videos_to_watch=1,
+            video_handler=lambda idx, total, t: {},
+        )
+        self.assertTrue(ok)
+        # Ensure we tapped back from profile and never tapped the y≈0.132 profile row on compact search
+        search_y_taps = [y for x, y in taps if 100 <= x <= 350 and 50 <= y <= 140]
+        self.assertTrue(all(y < 90 for y in search_y_taps), f"Unexpected lower tap on compact search: {search_y_taps}")
 
 
 if __name__ == "__main__":

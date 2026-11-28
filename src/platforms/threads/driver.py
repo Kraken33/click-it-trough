@@ -254,6 +254,12 @@ class ThreadsDriver(PlatformDriver):
             elif state in ("search", "search_video"):
                 runner.wda.dismiss_keyboard()
                 runner.gesture.tap_profile_back()
+            elif state == "other_tab" and markers and "feed_switcher" in markers:
+                for_you_btn = _find_btn(screen, r"^for you$", region=(0.04, 0.20, 0.60, 0.45))
+                if for_you_btn:
+                    runner.wda.tap(for_you_btn[0] * w, for_you_btn[1] * h)
+                else:
+                    runner.wda.tap(w * 0.95, h * 0.50)
             elif state == "other_tab" and markers and "new_thread_composer" in markers:
                 runner.wda.dismiss_keyboard()
                 cancel_btn = _find_btn(screen, r"cancel|відміна|отмена", region=(0.0, 0.04, 0.35, 0.14))
@@ -549,6 +555,15 @@ class ThreadsDriver(PlatformDriver):
             return f"Threads {state}: Tapping top-left '<' back"
 
         if state == "other_tab":
+            if markers and "feed_switcher" in markers:
+                for_you_btn = runner.detector.find_button_coordinate(
+                    screen, r"^for you$", region=(0.04, 0.20, 0.60, 0.45)
+                )
+                if for_you_btn and step % 2 == 1:
+                    runner.wda.tap(for_you_btn[0] * w, for_you_btn[1] * h)
+                    return "Threads Feeds drawer: Tapping OCR 'For you'"
+                runner.wda.tap(w * 0.95, h * 0.50)
+                return "Threads Feeds drawer: Tapping right-edge feed peek to dismiss"
             if markers and "new_thread_composer" in markers:
                 runner.wda.dismiss_keyboard()
                 cancel_btn = runner.detector.find_button_coordinate(
@@ -576,6 +591,58 @@ class ThreadsDriver(PlatformDriver):
     def post_restart_to_feed(self, runner: Any) -> None:
         self.prepare_session_feed(runner)
 
+    @staticmethod
+    def _has_compact_top_search_pill(screen_image: Any) -> bool:
+        """
+        Lightweight (~1ms) pixel check for Threads' compact inline top-bar Search pill
+        at y ∈ [0.055, 0.095] (used when iOS collapses the large '< Search' nav bar).
+        Distinguishes the rounded gray/light pill from a plain black header (~0.02 vs ~0.90).
+        """
+        if screen_image is None or not hasattr(screen_image, "size") or not hasattr(screen_image, "crop"):
+            return False
+        try:
+            import numpy as np
+
+            w, h = screen_image.size
+            if w < 16 or h < 32:
+                return False
+            box = (int(w * 0.20), int(h * 0.055), int(w * 0.80), int(h * 0.095))
+            crop = screen_image.crop(box).convert("L")
+            arr = np.asarray(crop, dtype=np.float32)
+            if arr.size == 0:
+                return False
+            dark_pill = float(np.mean((arr >= 20.0) & (arr <= 68.0)))
+            light_pill = float(np.mean((arr >= 220.0) & (arr <= 248.0)))
+            return max(dark_pill, light_pill) >= 0.50
+        except Exception:
+            return False
+
+    def _find_search_pill_coord(self, screen_image: Any, detector: Any) -> Tuple[float, float]:
+        """
+        Locates the Threads Search input pill across both iOS navigation layouts:
+        1. Expanded two-row layout: '< Search' title at y≈0.074, Search pill below at y≈0.132.
+        2. Compact inline-header layout: '<' chevron + 'Q Search' pill on the same top row at y≈0.074
+           (where y≈0.132 is the first suggested user profile!).
+        """
+        if screen_image is not None and detector is not None and hasattr(detector, "find_button_coordinate"):
+            # Check expanded lower pill first so we don't tap the '< Search' title in two-row layout.
+            lower_pill = detector.find_button_coordinate(
+                screen_image, r"search|пошук|поиск", region=(0.08, 0.095, 0.85, 0.18)
+            )
+            if lower_pill:
+                return (max(0.25, min(0.78, float(lower_pill[0]))), float(lower_pill[1]))
+
+            # Check compact inline top-bar pill (x >= 0.11 excludes the '<' back chevron at x≈0.057).
+            top_pill = detector.find_button_coordinate(
+                screen_image, r"search|пошук|поиск", region=(0.11, 0.048, 0.85, 0.105)
+            )
+            if top_pill:
+                return (max(0.25, min(0.78, float(top_pill[0]))), float(top_pill[1]))
+
+        if self._has_compact_top_search_pill(screen_image):
+            return (0.45, 0.074)
+        return (0.45, 0.132)
+
     def perform_search_seeding(
         self,
         trainer: Any,
@@ -602,7 +669,7 @@ class ThreadsDriver(PlatformDriver):
         Closed-Loop OCR-Verified Threads Search Seeding:
         0. Ensure Threads is open and on clean feed (recover if on Thread detail / overlay).
         1. Reveal bottom/top bars (`ensure_bottom_bar_visible`) -> tap top-right Search icon -> verify `search`.
-        2. Focus Search input pill (`y ≈ 0.132`) -> type query -> verify via OCR.
+        2. Focus Search input pill (compact `y ≈ 0.074` or expanded `y ≈ 0.132`) -> type query -> verify via OCR.
         3. Submit search (`\\n` / keyboard Search) -> poll up to 5.0s for `search_video` (Top posts stream).
         4. Engage directly in the scrollable search post stream via `video_handler` (no 2-col tile tap!).
         5. Verified return to Home 'For You' feed (`feed`).
@@ -725,13 +792,26 @@ class ThreadsDriver(PlatformDriver):
                 notify(f"Typing Threads query '{term}' (attempt {attempt}/3)...")
                 if device_manager and detector:
                     scr = search_page_screen if (attempt == 1 and search_page_screen is not None) else self._fresh_screen(device_manager)
-                    pill = detector.find_button_coordinate(
-                        scr, r"search|пошук|поиск", region=(0.08, 0.09, 0.85, 0.18)
-                    ) if scr is not None else None
-                    if pill:
-                        client.tap(pill[0] * w, pill[1] * h)
-                    else:
-                        client.tap(w * 0.45, h * 0.132)
+                    if attempt > 1 and scr is not None:
+                        cur_st, _ = detector.detect_screen_state(scr)
+                        if cur_st in ("profile", "comments"):
+                            notify(f"Drifted to Threads '{cur_st}' during query entry; tapping Back...")
+                            gesture.tap_profile_back()
+                            time.sleep(0.7)
+                            scr = self._fresh_screen(device_manager)
+                        elif cur_st == "feed":
+                            notify("Drifted to Threads feed during query entry; reopening Search...")
+                            self.ensure_bottom_bar_visible(gesture, device_manager, detector)
+                            self._tap_search_icon(gesture, client, w, h)
+                            time.sleep(0.8)
+                            scr = self._fresh_screen(device_manager)
+                        elif cur_st in ("more_sheet", "share"):
+                            client.tap(w * 0.50, h * 0.14)
+                            time.sleep(0.5)
+                            scr = self._fresh_screen(device_manager)
+
+                    pill_x, pill_y = self._find_search_pill_coord(scr, detector)
+                    client.tap(pill_x * w, pill_y * h)
                     time.sleep(0.4)
 
                     client.send_keys(term)
@@ -748,10 +828,12 @@ class ThreadsDriver(PlatformDriver):
                             query_verified = True
                             confirmed_search_screen = post_screen
                             break
-                        client.send_keys("\b" * (len(term) + 3))
-                        time.sleep(0.3)
+                        post_st, _ = detector.detect_screen_state(post_screen)
+                        if post_st in ("search", "keyboard", "comment_input"):
+                            client.send_keys("\b" * (len(term) + 3))
+                            time.sleep(0.3)
                 else:
-                    client.tap(w * 0.45, h * 0.132)
+                    client.tap(w * 0.45, h * 0.074)
                     time.sleep(0.3)
                     client.send_keys(term)
                     query_verified = True
@@ -875,13 +957,21 @@ class ThreadsDriver(PlatformDriver):
                         time.sleep(0.4)
                         continue
                     last_captured_screen = screen
-                    st, _ = detector.detect_screen_state(screen)
+                    st, step_markers = detector.detect_screen_state(screen)
                     still_has_back = bool(callable(has_back_fn) and has_back_fn(screen))
                     if st == "feed" and not still_has_back:
                         notify("Confirmed back on Threads For You feed ✅")
                         on_feed = True
                         break
-                    if st in ("comment_input", "keyboard", "more_sheet", "share"):
+                    if st == "other_tab" and step_markers and "feed_switcher" in step_markers:
+                        fy_btn = detector.find_button_coordinate(
+                            screen, r"^for you$", region=(0.04, 0.20, 0.60, 0.45)
+                        )
+                        if fy_btn:
+                            client.tap(fy_btn[0] * w, fy_btn[1] * h)
+                        else:
+                            client.tap(w * 0.95, h * 0.50)
+                    elif st in ("comment_input", "keyboard", "more_sheet", "share"):
                         client.dismiss_keyboard()
                         client.tap(w * 0.50, h * 0.14)
                     elif st in ("comments", "search_video", "search") or still_has_back:

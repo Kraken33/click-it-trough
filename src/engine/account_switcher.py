@@ -63,6 +63,8 @@ class AccountSwitcher:
     def _sync_screen_size(self) -> Tuple[int, int]:
         try:
             w, h = self.device_manager.client.get_window_size()
+            if w > h > 0:
+                w, h = h, w
             self.gesture.screen_width = w
             self.gesture.screen_height = h
             return int(w), int(h)
