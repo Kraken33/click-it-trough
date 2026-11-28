@@ -27,6 +27,7 @@ import { ToastProvider, useToast } from './components/ui/ToastProvider';
 import { Sidebar, type WorkspaceSection } from './components/layout/Sidebar';
 import { TopBar } from './components/layout/TopBar';
 import { PhoneMirrorPanel } from './components/mirror/PhoneMirrorPanel';
+import { AddIphoneModal } from './components/onboarding/AddIphoneModal';
 import { ConnectionDoctorModal } from './components/onboarding/ConnectionDoctorModal';
 import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
 import { LiveWorkspaceTab, type ActivityLogEntry } from './components/workspace/LiveWorkspaceTab';
@@ -73,6 +74,8 @@ function DashboardShell() {
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('live');
   const [doctorOpen, setDoctorOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [addIphoneOpen, setAddIphoneOpen] = useState(false);
+  const [addIphoneTargetId, setAddIphoneTargetId] = useState<string | undefined>(undefined);
   const [setupBannerDismissed, setSetupBannerDismissed] = useState<boolean>(
     () => localStorage.getItem('wf_setup_banner_dismissed') === '1'
   );
@@ -275,6 +278,39 @@ function DashboardShell() {
       }
     } finally {
       setIsDiscovering(false);
+    }
+  };
+
+  const handleConnectWifi = async (
+    address: string,
+    name?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch('/api/devices/connect-wifi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address, name }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, error: data.detail || 'Could not reach iPhone over Wi-Fi.' };
+      }
+      if (Array.isArray(data.devices)) {
+        applyDevicesList(data.devices);
+      } else {
+        await fetchDevices();
+      }
+      if (data.device?.device_id) {
+        handleSelectDevice(data.device.device_id);
+      }
+      toast({
+        tone: 'success',
+        title: 'Connected over Wi-Fi',
+        description: data.device?.name || address,
+      });
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, error: e?.message || 'Network error while connecting over Wi-Fi.' };
     }
   };
 
@@ -1186,6 +1222,12 @@ function DashboardShell() {
   };
 
   const showDeviceLayout = activeSection !== 'fleet' && activeSection !== 'niche_library';
+  const unconfiguredDevices = devices.filter((d) => d.device_id !== 'default' && !d.wda_alive);
+
+  const openAddIphone = (deviceId?: string) => {
+    setAddIphoneTargetId(deviceId);
+    setAddIphoneOpen(true);
+  };
 
   return (
     <div className="min-h-screen bg-[#090a0f] text-slate-100 flex font-sans">
@@ -1207,6 +1249,7 @@ function DashboardShell() {
         onDiscoverDevices={handleDiscoverDevices}
         onOpenDoctor={() => setDoctorOpen(true)}
         onOpenOnboarding={() => setOnboardingOpen(true)}
+        onOpenAddIphone={openAddIphone}
       />
 
       {/* Main Content Area */}
@@ -1240,8 +1283,27 @@ function DashboardShell() {
           onCloseApp={handleCloseApp}
         />
 
-        {/* Non-blocking Setup Prompt Banner when Phone Bridge is Offline */}
-        {!isConnected && !setupBannerDismissed && (
+        {/* Non-blocking Setup Prompt Banner when Any Detected iPhone Needs Setup */}
+        {unconfiguredDevices.length > 0 && (
+          <div className="bg-amber-500/10 border-b border-amber-500/25 px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-amber-200">
+              <Sparkles className="w-4 h-4 text-amber-400 flex-shrink-0" />
+              <span>
+                <strong>{unconfiguredDevices[0].name} needs setup.</strong> Install &amp; start Phone Bridge automatically in 1 click.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => openAddIphone(unconfiguredDevices[0].device_id)}
+              className="px-3.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-black font-semibold transition cursor-pointer"
+            >
+              Set Up iPhone
+            </button>
+          </div>
+        )}
+
+        {/* Non-blocking Setup Prompt Banner when No Phone Bridge is Online */}
+        {!isConnected && unconfiguredDevices.length === 0 && !setupBannerDismissed && (
           <div className="bg-indigo-500/10 border-b border-indigo-500/25 px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-2 text-indigo-200">
               <Sparkles className="w-4 h-4 text-indigo-400 flex-shrink-0" />
@@ -1532,6 +1594,7 @@ function DashboardShell() {
         onClose={() => setDoctorOpen(false)}
         onDiscoverDevices={handleDiscoverDevices}
         onLaunchWda={handleLaunchWda}
+        onConnectWifi={handleConnectWifi}
       />
 
       <OnboardingWizard
@@ -1541,9 +1604,36 @@ function DashboardShell() {
         onClose={() => setOnboardingOpen(false)}
         onDiscoverDevices={handleDiscoverDevices}
         onLaunchWda={handleLaunchWda}
+        onConnectWifi={handleConnectWifi}
         onInstallStarterPack={handleInstallStarterPack}
         onTestSwipe={handleTestSwipe}
         onStartWarming={() => handleStart()}
+      />
+
+      <AddIphoneModal
+        open={addIphoneOpen}
+        initialDeviceId={addIphoneTargetId}
+        devices={devices}
+        onClose={() => setAddIphoneOpen(false)}
+        onDiscoverDevices={handleDiscoverDevices}
+        onLaunchWda={handleLaunchWda}
+        onSelectDeviceAndOpen={(did) => {
+          handleSelectDevice(did);
+          setActiveSection('live');
+        }}
+        onAddFirstAccount={async (did, handle, platform) => {
+          const res = await fetch(`/api/devices/${encodeURIComponent(did)}/accounts`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ handle, platform }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            await fetchDevices();
+            if (data.account?.account_id) handleSelectAccount(data.account.account_id);
+            toast({ tone: 'success', title: `Added @${handle.replace(/^@/, '')}` });
+          }
+        }}
       />
 
       <AiSuggestionsModal

@@ -143,6 +143,14 @@ class ScreenDetector:
         r"для вас",
         r"підписки",
         r"подписки",
+        r"главная",
+        r"головна",
+        r"друзья",
+        r"друзі",
+        r"входящие",
+        r"вхідні",
+        r"профиль",
+        r"профіль",
         r"\badd comment\b",
         r"\bshare to\b",
         r"\bhome\b",
@@ -337,6 +345,19 @@ class ScreenDetector:
         r"\bhost\b",
         r"\bexplore more lives\b",
         r"\bwatch live\b",
+        # Russian / Ukrainian TikTok LIVE room indicators
+        r"ежедневный рейтинг",
+        r"щоденний рейтинг",
+        r"теперь с нами",
+        r"тепер з нами",
+        r"введите сообщен",
+        r"введіть повідомлен",
+        r"отправить подарок",
+        r"надіслати подарунок",
+        r"популярные трансляции",
+        r"смотреть live",
+        r"нажмите,?\s+чтобы войти",
+        r"\bзапросить\b",
     ]
 
     ocr: Optional[VisionOCR] = None
@@ -437,7 +458,17 @@ class ScreenDetector:
         f_lowered = full_text.lower()
         if "live" in h_lowered and ("watch live" in f_lowered or "tap to join" in f_lowered or "host" in f_lowered):
             return True
-        if "swipe up to explore more lives" in f_lowered:
+        if any(
+            m in f_lowered
+            for m in (
+                "swipe up to explore more lives",
+                "ежедневный рейтинг",
+                "теперь с нами",
+                "введите сообщен",
+                "щоденний рейтинг",
+                "тепер з нами",
+            )
+        ):
             return True
         return False
 
@@ -1179,7 +1210,7 @@ class ScreenDetector:
         """
         raw_text = text.lower() if text is not None else self.ocr.extract_text(screen_image).lower()
         has_bottom_bar = any(h in raw_text for h in ["home", "головна", "главная", "startseite"]) and any(
-            p in raw_text for p in ["profile", "prof ile", "inbox", "discover", "friends", "freunde"]
+            p in raw_text for p in ["profile", "prof ile", "inbox", "discover", "friends", "freunde", "профиль", "профіль", "входящие", "вхідні", "друзья", "друзі"]
         )
         has_feed_tabs = any(
             re.search(r"\b" + re.escape(t) + r"\b", raw_text)
@@ -1191,7 +1222,32 @@ class ScreenDetector:
         matched = [p for p in self.LIVE_ROOM_PATTERNS if re.search(p, raw_text)]
         if len(matched) >= 2:
             return True, matched
-        if any(g in raw_text for g in ["send gift", "rose", "tap to join", "multi-guest", "share live", "shared the live", "host", "joined", "popular live", "daily ranking", "sag hallo", "herzgeste", "commission paid"]):
+        if any(
+            g in raw_text
+            for g in [
+                "send gift",
+                "rose",
+                "tap to join",
+                "multi-guest",
+                "share live",
+                "shared the live",
+                "host",
+                "joined",
+                "popular live",
+                "daily ranking",
+                "sag hallo",
+                "herzgeste",
+                "commission paid",
+                "ежедневный рейтинг",
+                "щоденний рейтинг",
+                "теперь с нами",
+                "тепер з нами",
+                "введите сообщен",
+                "введіть повідомлен",
+                "отправить подарок",
+                "популярные трансляции",
+            ]
+        ):
             return True, matched or ["live_room"]
         return False, []
 

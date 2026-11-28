@@ -1,16 +1,135 @@
 import asyncio
 import inspect
+import ipaddress
 import json
 import logging
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from .wda_client import WDAClient
 
 logger = logging.getLogger(__name__)
+
+
+def normalize_wifi_wda_url(address: str, default_port: int = 8100) -> str:
+    """
+    Normalizes user-supplied Wi-Fi addresses into a valid WDA HTTP base URL.
+    Accepts: '192.168.1.42', '192.168.1.42:8100', 'http://192.168.1.42:8100',
+    'iphone.local', or IPv6 '[fd00::1]:8100'.
+    """
+    raw = (address or "").strip()
+    if not raw:
+        raise ValueError("Wi-Fi IP address or hostname is required.")
+
+    if "://" not in raw:
+        # Handle bare IPv6 without brackets
+        try:
+            ipaddress.IPv6Address(raw)
+            raw = f"http://[{raw}]:{default_port}"
+        except ValueError:
+            raw = f"http://{raw}"
+
+    parsed = urlparse(raw)
+    scheme = parsed.scheme if parsed.scheme in ("http", "https") else "http"
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"Invalid Wi-Fi address: {address}")
+
+    port = parsed.port or default_port
+    if ":" in host and not host.startswith("["):
+        host_fmt = f"[{host}]"
+    else:
+        host_fmt = host
+    return f"{scheme}://{host_fmt}:{port}"
+
+
+def is_wifi_wda_url(wda_url: str) -> bool:
+    """Returns True if the WDA URL points to a non-loopback network/LAN address."""
+    if not wda_url:
+        return False
+    try:
+        parsed = urlparse(wda_url if "://" in wda_url else f"http://{wda_url}")
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host in ("localhost", "127.0.0.1", "::1"):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def extract_wda_server_url_from_log(log_path: str) -> Optional[str]:
+    """Parses the latest `ServerURLHere->http://...<-ServerURLHere` URL from a WDA log file."""
+    if not log_path or not os.path.exists(log_path):
+        return None
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            tail = f.read()[-16384:]
+        marker_start = "ServerURLHere->"
+        marker_end = "<-ServerURLHere"
+        idx = tail.rfind(marker_start)
+        if idx == -1:
+            return None
+        start = idx + len(marker_start)
+        end = tail.find(marker_end, start)
+        if end == -1:
+            return None
+        url = tail[start:end].strip()
+        return url if url.startswith("http") else None
+    except Exception:
+        return None
+
+
+def probe_wifi_endpoint(wda_url: str, timeout: float = 2.5) -> Dict[str, Any]:
+    """
+    Probes a Wi-Fi WebDriverAgent HTTP endpoint (/status) and returns
+    reachability, device metadata, and screen dimensions if online.
+    """
+    client = WDAClient(base_url=wda_url, timeout=timeout)
+    try:
+        if not client.is_alive():
+            return {
+                "reachable": False,
+                "wda_url": wda_url,
+                "error": (
+                    f"Could not reach Phone Bridge at {wda_url}. "
+                    "Make sure your Mac and iPhone are on the same Wi-Fi network and WebDriverAgent is running."
+                ),
+            }
+        status = client.get_status()
+        ios_info = status.get("ios") if isinstance(status.get("ios"), dict) else {}
+        os_info = status.get("os") if isinstance(status.get("os"), dict) else {}
+        udid = str(
+            status.get("udid")
+            or ios_info.get("udid")
+            or status.get("deviceUdid")
+            or ""
+        ).strip()
+        ios_version = str(os_info.get("version") or ios_info.get("version") or "").strip()
+        screen_size = None
+        try:
+            w, h = client.get_window_size()
+            if w and h:
+                screen_size = {"width": w, "height": h}
+        except Exception:
+            pass
+        return {
+            "reachable": True,
+            "wda_url": wda_url,
+            "udid": udid,
+            "ios_version": ios_version,
+            "screen_size": screen_size,
+        }
+    except Exception as e:
+        return {
+            "reachable": False,
+            "wda_url": wda_url,
+            "error": f"Connection failed for {wda_url}: {e}",
+        }
 
 
 def _find_pymobiledevice3_bin() -> str:
@@ -61,7 +180,7 @@ def parse_remote_browse_devices(raw_devices: List[Dict[str, Any]]) -> List[Dict[
             "tunnel_ip": tunnel_ip,
             "attached_physically": attached_physically,
             "connected": raw_case == "connected" or bool(tunnel_ip),
-            "connection_type": "usb" if attached_physically else "remote",
+            "connection_type": "usb" if attached_physically else "wifi",
             "wda_url": f"http://[{tunnel_ip}]:8100" if tunnel_ip else "",
             "wda_alive": False,
             "screen_size": None,
@@ -130,12 +249,87 @@ class DeviceDiscovery:
             logger.debug(f"usbmux discovery failed: {e}")
         return devices
 
+    def _query_devicectl(self) -> List[Dict[str, Any]]:
+        """
+        Queries Xcode's `xcrun devicectl list devices` to discover Wi-Fi (localNetwork)
+        and USB-paired iPhones on macOS / iOS 17+.
+        """
+        devices: List[Dict[str, Any]] = []
+        tmp_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+                tmp_path = tf.name
+            res = subprocess.run(
+                ["xcrun", "devicectl", "list", "devices", "--json-output", tmp_path],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+            if res.returncode != 0 or not os.path.exists(tmp_path):
+                return devices
+            with open(tmp_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            raw_list = (data.get("result") or {}).get("devices") or []
+            for dev in raw_list:
+                if not isinstance(dev, dict):
+                    continue
+                hw = dev.get("hardwareProperties") or {}
+                props = dev.get("deviceProperties") or {}
+                conn = dev.get("connectionProperties") or {}
+                if str(hw.get("platform") or "").lower() not in ("ios", ""):
+                    continue
+                udid = str(hw.get("udid") or "").strip()
+                if not udid:
+                    continue
+                transport = str(conn.get("transportType") or "").lower()
+                tunnel_state = str(conn.get("tunnelState") or "").lower()
+                tunnel_ip = str(conn.get("tunnelIPAddress") or "").strip()
+                is_usb = transport == "wired"
+                is_wifi = transport in ("localnetwork", "wifi")
+                if not (is_usb or is_wifi or tunnel_state == "connected" or tunnel_ip):
+                    continue
+                devices.append({
+                    "udid": udid,
+                    "name": str(props.get("name") or "iPhone"),
+                    "model": str(hw.get("marketingName") or hw.get("productType") or ""),
+                    "tunnel_ip": tunnel_ip,
+                    "attached_physically": is_usb,
+                    "connected": tunnel_state == "connected" or is_usb or bool(tunnel_ip),
+                    "connection_type": "usb" if is_usb else "wifi",
+                    "wda_url": f"http://[{tunnel_ip}]:8100" if tunnel_ip else "",
+                    "wda_alive": False,
+                    "screen_size": None,
+                })
+        except Exception as e:
+            logger.debug(f"devicectl discovery failed: {e}")
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        return devices
+
     def discover_devices(self, probe_wda: bool = True) -> List[Dict[str, Any]]:
-        """Enumerates connected iOS devices with tunnel address and live WDA status."""
+        """Enumerates connected USB & Wi-Fi iOS devices with live WDA status."""
         by_udid: Dict[str, Dict[str, Any]] = {}
 
         for dev in self._query_remote_browse():
             by_udid[dev["udid"]] = dev
+
+        for ddev in self._query_devicectl():
+            udid = ddev["udid"]
+            if udid not in by_udid:
+                by_udid[udid] = ddev
+            else:
+                if not by_udid[udid].get("tunnel_ip") and ddev.get("tunnel_ip"):
+                    by_udid[udid]["tunnel_ip"] = ddev["tunnel_ip"]
+                    by_udid[udid]["wda_url"] = ddev["wda_url"]
+                if not by_udid[udid].get("model") and ddev.get("model"):
+                    by_udid[udid]["model"] = ddev["model"]
+                if ddev.get("attached_physically"):
+                    by_udid[udid]["attached_physically"] = True
+                    by_udid[udid]["connection_type"] = "usb"
 
         for udev in self._query_usbmux():
             udid = udev["udid"]
@@ -144,19 +338,38 @@ class DeviceDiscovery:
             else:
                 by_udid[udid]["attached_physically"] = True
                 by_udid[udid]["connected"] = True
+                by_udid[udid]["connection_type"] = "usb"
 
         devices = list(by_udid.values())
         if probe_wda:
+            logs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../logs"))
             for dev in devices:
+                # Prefer direct Wi-Fi LAN URL printed by WDA (ServerURLHere->http://192.168.x.x:8100)
+                # when device is not physically attached via USB, or if tunnel probe fails.
+                candidates: List[str] = []
                 if dev.get("wda_url"):
-                    client = WDAClient(base_url=dev["wda_url"], timeout=1.5)
+                    candidates.append(dev["wda_url"])
+                wda_log = os.path.join(logs_dir, f"wda_{dev['udid'].replace('/', '_')}.log")
+                lan_url = extract_wda_server_url_from_log(wda_log)
+                if lan_url:
+                    if not dev.get("attached_physically"):
+                        candidates.insert(0, lan_url)
+                    elif lan_url not in candidates:
+                        candidates.append(lan_url)
+
+                for cand in candidates:
+                    client = WDAClient(base_url=cand, timeout=1.5)
                     if client.is_alive():
+                        dev["wda_url"] = cand
                         dev["wda_alive"] = True
+                        if is_wifi_wda_url(cand) and not dev.get("attached_physically"):
+                            dev["connection_type"] = "wifi"
                         try:
                             w, h = client.get_window_size()
                             dev["screen_size"] = {"width": w, "height": h}
                         except Exception:
                             pass
+                        break
 
         devices.sort(
             key=lambda d: (
@@ -179,6 +392,101 @@ class DeviceDiscovery:
                 if client.is_alive():
                     return candidate
         return None
+
+
+def classify_wda_install_error(log_text: str) -> Optional[Dict[str, Any]]:
+    """
+    Inspects xcodebuild / WDA output and returns structured, user-friendly
+    remediation steps when Apple requires a manual action on the iPhone or Mac.
+    """
+    low = (log_text or "").lower()
+    if not low.strip():
+        return None
+
+    if (
+        "developer app certificate is not trusted" in low
+        or "has not been explicitly trusted" in low
+        or "invalid code signature, inadequate entitlements" in low
+        or "verify the developer" in low
+        or "0xe8008018" in low
+        or "untrusted developer" in low
+    ):
+        return {
+            "code": "trust_certificate",
+            "title": "Trust Developer App on Your iPhone",
+            "steps": [
+                "On your iPhone, open Settings → General → VPN & Device Management.",
+                "Tap your Apple ID under Developer App and tap Trust.",
+                "Return here and click Retry Install.",
+            ],
+        }
+
+    if (
+        "developer mode is disabled" in low
+        or "enable developer mode" in low
+        or ("developer mode" in low and ("disabled" in low or "turn on" in low or "not enabled" in low))
+    ):
+        return {
+            "code": "developer_mode",
+            "title": "Enable Developer Mode on Your iPhone",
+            "steps": [
+                "On your iPhone, open Settings → Privacy & Security → Developer Mode.",
+                "Toggle Developer Mode ON and allow your iPhone to restart.",
+                "Unlock your iPhone after reboot, confirm Turn On, then click Retry Install.",
+            ],
+        }
+
+    if (
+        "device is locked" in low
+        or "passcode protected" in low
+        or ("locked" in low and ("unlock" in low or "unable to launch" in low))
+    ):
+        return {
+            "code": "unlock_device",
+            "title": "Unlock Your iPhone Screen",
+            "steps": [
+                "Unlock your iPhone with Face ID / Touch ID or your passcode.",
+                "Keep the screen awake on the Home Screen and click Retry Install.",
+            ],
+        }
+
+    if (
+        "manual pairing of this device is already in progress" in low
+        or "auto-pair failed" in low
+        or "coredeviceerror code=4001" in low
+        or "not paired" in low
+        or "invalid hostid" in low
+        or "trust this computer" in low
+        or "pairing dialog" in low
+    ):
+        return {
+            "code": "trust_computer",
+            "title": "Finish 'Trust This Computer' Pairing on Your iPhone",
+            "steps": [
+                "Unlock the new iPhone and tap Trust on the 'Trust This Computer?' popup (then enter your passcode).",
+                "If no popup appears, open Finder on your Mac, click the iPhone in the sidebar, and click Trust — or unplug and replug the USB cable.",
+                "Once trusted, click Retry Install below.",
+            ],
+        }
+
+    if (
+        "requires a development team" in low
+        or "no signing certificate" in low
+        or "no profiles for" in low
+        or "failed to register bundle identifier" in low
+        or ("signing for" in low and "requires" in low)
+    ):
+        return {
+            "code": "xcode_signing",
+            "title": "One-Time Apple ID Signing Needed in Xcode",
+            "steps": [
+                "Click 'Open in Xcode' below.",
+                "Select WebDriverAgentRunner → Signing & Capabilities → choose your Apple ID Team.",
+                "Change the Bundle Identifier if prompted (e.g. com.yourname.wda), then click Retry Install here.",
+            ],
+        }
+
+    return None
 
 
 class WDALauncher:
@@ -209,7 +517,23 @@ class WDALauncher:
         with self._lock:
             existing = self._processes.get(udid)
             if existing and existing.poll() is None:
-                return self.get_status(udid)
+                # If stuck waiting on a manual pairing/cert prompt, restart cleanly on retry
+                log_file = self._log_path(udid)
+                tail_text = ""
+                if os.path.exists(log_file):
+                    try:
+                        with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
+                            tail_text = "\n".join(lf.read().splitlines()[-40:])
+                    except Exception:
+                        pass
+                if classify_wda_install_error(tail_text) is not None and "ServerURLHere->" not in tail_text:
+                    existing.terminate()
+                    try:
+                        existing.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        existing.kill()
+                else:
+                    return self.get_status(udid)
 
             os.makedirs(self.logs_dir, exist_ok=True)
             derived_path = os.path.join(self.derived_root, udid.replace("/", "_"))
@@ -269,10 +593,11 @@ class WDALauncher:
         if os.path.exists(log_file):
             try:
                 with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-                    tail_lines = f.read().splitlines()[-60:]
+                    tail_lines = f.read().splitlines()[-220:]
             except Exception:
                 pass
         tail_text = "\n".join(tail_lines)
+        server_url = extract_wda_server_url_from_log(log_file)
 
         with self._lock:
             proc = self._processes.get(udid)
@@ -284,6 +609,9 @@ class WDALauncher:
             low = line.lower()
             if (
                 "developer app certificate is not trusted" in low
+                or "developer mode" in low
+                or "device is locked" in low
+                or "requires a development team" in low
                 or "code signature" in low
                 or "finished with error:" in low
                 or "failed to launch" in low
@@ -293,23 +621,45 @@ class WDALauncher:
                 last_error = line.strip()
                 break
 
+        action_required = classify_wda_install_error(tail_text)
+        low_tail = tail_text.lower()
+
         if is_alive:
             if "ServerURLHere->" in tail_text:
                 status = "running"
+                phase = "running"
+            elif action_required:
+                status = "starting"
+                phase = "action_required"
+            elif "testing started" in low_tail or "installing" in low_tail or "test case" in low_tail:
+                status = "starting"
+                phase = "installing"
             else:
                 status = "starting"
+                phase = "building"
+        elif action_required and os.path.exists(log_file):
+            status = "error"
+            phase = "action_required"
         elif exit_code is not None and exit_code != 0:
             status = "error"
+            phase = "error"
         elif last_error and os.path.exists(log_file):
             status = "error"
+            phase = "error"
         else:
             status = "stopped"
+            phase = "idle"
 
+        clean_tail = [ln.strip() for ln in tail_lines if ln.strip()][-10:]
         return {
             "udid": udid,
             "status": status,
+            "phase": phase,
             "pid": proc.pid if proc else None,
             "exit_code": exit_code,
             "last_error": last_error,
+            "action_required": action_required,
+            "server_url": server_url or "",
+            "log_tail": clean_tail,
             "log_file": log_file if os.path.exists(log_file) else "",
         }

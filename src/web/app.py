@@ -219,7 +219,16 @@ def create_app(
             logger.debug(f"Device WDA sync note: {e}")
 
     def _exec_capture_screen(worker: DeviceWorker):
-        img = worker.device_manager.get_screen()
+        is_running = bool(worker.runner._thread and worker.runner._thread.is_alive())
+        try:
+            img = (
+                worker.device_manager.get_screen(max_age=3.0, skip_if_busy=True)
+                if is_running
+                else worker.device_manager.get_screen()
+            )
+        except TypeError:
+            # Mocked DeviceManagers in tests may only accept ()
+            img = worker.device_manager.get_screen()
         if img:
             thumb = img.copy()
             thumb.thumbnail((360, 780))
@@ -232,7 +241,15 @@ def create_app(
         return {"status": "error"}
 
     def _exec_screen_raw(worker: DeviceWorker):
-        img = worker.device_manager.get_screen()
+        is_running = bool(worker.runner._thread and worker.runner._thread.is_alive())
+        try:
+            img = (
+                worker.device_manager.get_screen(max_age=3.0, skip_if_busy=True)
+                if is_running
+                else worker.device_manager.get_screen()
+            )
+        except TypeError:
+            img = worker.device_manager.get_screen()
         if not img:
             raise HTTPException(status_code=503, detail="Screen unavailable")
         buf = io.BytesIO()
@@ -507,12 +524,12 @@ def create_app(
 
         checks.append({
             "id": "usb_device",
-            "label": "iPhone USB Connection",
+            "label": "iPhone Connection (USB / Wi-Fi)",
             "status": "ok" if (usb_connected or wda_online) else "warn",
             "detail": (
-                f"{len(usb_connected or wda_online)} iPhone(s) detected"
+                f"{len(usb_connected or wda_online)} iPhone(s) connected"
                 if (usb_connected or wda_online)
-                else "Plug in your iPhone via USB, unlock it, and tap Trust"
+                else "Plug in via USB or connect over Wi-Fi using your iPhone IP"
             ),
         })
 
@@ -553,6 +570,83 @@ def create_app(
     def discover_devices():
         devices = fleet_manager.discover_and_sync_devices(probe_wda=True)
         return {"status": "ok", "devices": devices}
+
+    @app.post("/api/devices/connect-wifi")
+    def connect_wifi_device(payload: Dict[str, Any] = Body(default_factory=dict)):
+        from src.bridge.device_discovery import normalize_wifi_wda_url, probe_wifi_endpoint
+
+        address = str(payload.get("address") or payload.get("wda_url") or "").strip()
+        port = int(payload.get("port") or 8100)
+        requested_name = str(payload.get("name") or "").strip()
+        requested_id = str(payload.get("device_id") or "").strip()
+
+        try:
+            wda_url = normalize_wifi_wda_url(address, default_port=port)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        probe = probe_wifi_endpoint(wda_url, timeout=2.5)
+        if not probe.get("reachable"):
+            raise HTTPException(status_code=502, detail=probe.get("error") or f"Could not reach {wda_url}")
+
+        cur_db = getattr(app.state, "db", db)
+        existing_list = cur_db.get_devices()
+        detected_udid = str(probe.get("udid") or "").strip()
+
+        # Resolve target device_id: explicit -> detected UDID -> existing matching URL -> wifi_<host>
+        if requested_id:
+            did = requested_id
+        elif detected_udid:
+            did = detected_udid
+        else:
+            matched = next((d for d in existing_list if d.get("wda_url") == wda_url), None)
+            if matched:
+                did = matched["device_id"]
+            else:
+                safe_host = address.replace("http://", "").replace("https://", "").split("/")[0].replace(":", "_")
+                did = f"wifi_{safe_host}"
+
+        existing = cur_db.get_device(did)
+        sz = probe.get("screen_size") or {}
+        sw = int(sz.get("width") or (existing.get("screen_width", 393) if existing else 393))
+        sh = int(sz.get("height") or (existing.get("screen_height", 852) if existing else 852))
+        if sw > sh > 0:
+            sw, sh = sh, sw
+
+        name = requested_name or (existing.get("name") if existing else "") or f"iPhone Wi-Fi ({address.split(':')[0]})"
+        saved = cur_db.upsert_device(
+            device_id=did,
+            name=name,
+            model=str((existing or {}).get("model") or "Wi-Fi"),
+            wda_url=wda_url,
+            local_port=int((existing or {}).get("local_port") or port),
+            tunnel_ip=str((existing or {}).get("tunnel_ip") or ""),
+            bundle_id=str((existing or {}).get("bundle_id") or "com.zhiliaoapp.musically"),
+            screen_width=sw,
+            screen_height=sh,
+            enabled=True,
+        )
+        if not cur_db.get_accounts(did):
+            cur_db.create_account(device_id=did, handle="main", display_name="Main Account")
+
+        worker = fleet_manager.ensure_worker(did)
+        worker.device_manager.wda_url = saved["wda_url"]
+        worker.device_manager.client = WDAClient(base_url=saved["wda_url"])
+        worker.runner.wda = worker.device_manager.client
+        worker.runner.gesture.client = worker.device_manager.client
+        worker.wda_alive_cached = True
+        worker.wda_alive_ts = time.time()
+        if did != "default" and "default" in fleet_manager.workers:
+            fleet_manager.workers["default"].scheduler.stop()
+        worker.scheduler.start()
+
+        return {
+            "status": "ok",
+            "reachable": True,
+            "wda_url": wda_url,
+            "device": saved,
+            "devices": fleet_manager.get_devices_enriched(),
+        }
 
     @app.post("/api/devices")
     def create_or_register_device(payload: Dict[str, Any]):
@@ -630,6 +724,77 @@ def create_app(
     @app.get("/api/devices/{device_id}/wda-status")
     def get_device_wda_status(device_id: str):
         return wda_launcher.get_status(device_id)
+
+    @app.get("/api/devices/{device_id}/setup-status")
+    def get_device_setup_status(device_id: str):
+        """
+        Live polling endpoint for the 'Add New iPhone' auto-installer.
+        Syncs the device's WDA URL automatically as soon as ServerURLHere is live.
+        """
+        from src.bridge.device_discovery import is_wifi_wda_url
+
+        launch_info = wda_launcher.get_status(device_id)
+        dev = db.get_device(device_id)
+        candidate_urls: List[str] = []
+        if launch_info.get("server_url"):
+            candidate_urls.append(launch_info["server_url"])
+        if dev and dev.get("wda_url") and dev["wda_url"] not in candidate_urls:
+            candidate_urls.append(dev["wda_url"])
+
+        wda_alive = False
+        active_url = dev.get("wda_url", "") if dev else ""
+        for url in candidate_urls:
+            try:
+                client = WDAClient(base_url=url, timeout=1.5)
+                if client.is_alive():
+                    wda_alive = True
+                    active_url = url
+                    break
+            except Exception:
+                continue
+
+        if wda_alive and dev and active_url:
+            if dev.get("wda_url") != active_url:
+                db.upsert_device(
+                    device_id=device_id,
+                    name=dev["name"],
+                    model=dev.get("model", ""),
+                    wda_url=active_url,
+                    local_port=int(dev.get("local_port", 8100)),
+                    tunnel_ip=dev.get("tunnel_ip", ""),
+                    bundle_id=dev.get("bundle_id", "com.zhiliaoapp.musically"),
+                    screen_width=int(dev.get("screen_width", 393)),
+                    screen_height=int(dev.get("screen_height", 852)),
+                    enabled=bool(dev.get("enabled", True)),
+                )
+            worker = fleet_manager.ensure_worker(device_id)
+            if worker.device_manager.wda_url != active_url:
+                worker.device_manager.wda_url = active_url
+                worker.device_manager.client = WDAClient(base_url=active_url)
+                worker.runner.wda = worker.device_manager.client
+                worker.runner.gesture.client = worker.device_manager.client
+            worker.wda_alive_cached = True
+            worker.wda_alive_ts = time.time()
+
+        return {
+            "device_id": device_id,
+            "wda_alive": wda_alive,
+            "wda_url": active_url,
+            "connection_type": "wifi" if is_wifi_wda_url(active_url) else "usb",
+            "wda_launch": launch_info,
+        }
+
+    @app.post("/api/system/open-xcode-wda")
+    def open_xcode_wda():
+        import subprocess
+        proj = wda_launcher.wda_xcodeproj
+        if not os.path.exists(proj):
+            raise HTTPException(status_code=404, detail=f"WebDriverAgent project not found at {proj}")
+        try:
+            subprocess.Popen(["open", proj])
+            return {"status": "ok", "project": proj}
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to open Xcode: {e}")
 
     @app.get("/api/devices/{device_id}/accounts")
     def list_device_accounts(device_id: str):

@@ -435,6 +435,10 @@ class FleetManager:
                 bundle_id = self.base_config.get("device", {}).get("bundle_id", "com.zhiliaoapp.musically")
 
             wda_url = dev.get("wda_url") or existing.get(udid, {}).get("wda_url") or f"http://127.0.0.1:{local_port}"
+            if not dev.get("wda_alive") and existing.get(udid, {}).get("wda_url"):
+                from ..bridge.device_discovery import is_wifi_wda_url
+                if is_wifi_wda_url(existing[udid]["wda_url"]):
+                    wda_url = existing[udid]["wda_url"]
             sz = dev.get("screen_size") or {}
             sw = int(sz.get("width") or existing.get(udid, {}).get("screen_width", 393))
             sh = int(sz.get("height") or existing.get(udid, {}).get("screen_height", 852))
@@ -544,11 +548,21 @@ class FleetManager:
 
             stats = worker.runner.get_stats()
             wda_launch = self.wda_launcher.get_status(did) if did != "default" else {"status": "stopped"}
+            from ..bridge.device_discovery import is_wifi_wda_url
+            if usb_connected:
+                connection_type = "usb"
+            elif live_info and live_info.get("connection_type"):
+                connection_type = str(live_info["connection_type"])
+            elif is_wifi_wda_url(str(dev.get("wda_url") or "")):
+                connection_type = "wifi"
+            else:
+                connection_type = "usb"
 
             enriched.append({
                 **dev,
                 "wda_alive": wda_alive,
                 "usb_connected": usb_connected,
+                "connection_type": connection_type,
                 "wda_launch": wda_launch,
                 "accounts": accounts,
                 "session": stats,
@@ -609,6 +623,11 @@ class FleetManager:
                     "data": worker.runner.get_stats(),
                 })
                 return True, f"Selected {get_driver(target_platform).profile.display_name} account '{acct.get('display_name') or handle}'"
+
+            # Clear any leftover _stop_event from a previously stopped session before
+            # ensure_app_open() runs inside AccountSwitcher.
+            if hasattr(worker.runner, "_stop_event"):
+                worker.runner._stop_event.clear()
 
             ok, msg = worker.switcher.switch_to_account(handle)
             if ok:
@@ -685,6 +704,11 @@ class FleetManager:
                 and len(same_platform_accounts) > 1
             )
             if should_switch:
+                # Clear any leftover _stop_event from a previously stopped session before
+                # ensure_app_open() runs inside AccountSwitcher.
+                if hasattr(worker.runner, "_stop_event"):
+                    worker.runner._stop_event.clear()
+
                 ok, msg = worker.switcher.switch_to_account(handle)
                 if not ok:
                     return False, f"Account switch failed: {msg}"

@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Sparkles,
   Square,
+  Wifi,
   Wrench,
   AlertCircle,
 } from 'lucide-react';
@@ -155,8 +156,14 @@ export function TopBar({
         >
           {isConnected ? (
             <>
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Phone Connected</span>
+              {device?.connection_type === 'wifi' ? (
+                <Wifi className="w-3.5 h-3.5 text-cyan-300" />
+              ) : (
+                <CheckCircle2 className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {device?.connection_type === 'wifi' ? 'Wi-Fi Connected' : 'USB Connected'}
+              </span>
             </>
           ) : (
             <>

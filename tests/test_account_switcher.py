@@ -103,6 +103,67 @@ class TestAccountSwitcher(unittest.TestCase):
     def test_normalize_handle(self):
         self.assertEqual(normalize_handle("  @My_Handle "), "my_handle")
 
+    def test_finds_handle_when_ocr_inserts_space(self):
+        # Regression for Instagram switcher OCR reading "edmos 3d" for @edmos3d
+        switcher, _dm, _gesture, _recover_fn = self._make_switcher([])
+        obs_sheet = [
+            ("edmos.io", 0.28, 0.35, 0.15, 0.02),
+            ("edmos 3d", 0.28, 0.41, 0.16, 0.02),
+        ]
+        coords = switcher.find_account_in_sheet(obs_sheet, "edmos3d")
+        self.assertIsNotNone(coords)
+        self.assertAlmostEqual(coords[0], 0.28, places=2)
+        self.assertAlmostEqual(coords[1], 0.41, places=2)
+
+    def test_skips_blind_taps_when_ensure_app_open_fails(self):
+        # Regression for AccountSwitcher tapping Home Screen apps when ensure_app_open() returned False
+        switcher, _dm, gesture, _recover_fn = self._make_switcher([])
+        switcher.ensure_app_open_fn = MagicMock(return_value=False)
+
+        with patch("time.sleep", return_value=None):
+            ok, msg = switcher.switch_to_account("kseniia5487", max_attempts=2)
+
+        self.assertFalse(ok)
+        self.assertIn("Could not open", msg)
+        gesture.tap_at.assert_not_called()
+
+    def test_recovers_to_feed_before_profile_tap_when_on_search_reel(self):
+        # Regression for Instagram sitting on a Search Reel (no bottom nav bar) when switching accounts
+        obs_search_reel = [
+            ("HOW TO USE AI", 0.50, 0.20, 0.80, 0.04),
+            ("Add comment...", 0.22, 0.94, 0.28, 0.02),
+        ]
+        obs_feed = [("Profile", 0.90, 0.94, 0.10, 0.04)]
+        obs_profile = [("@edmos3d", 0.50, 0.30, 0.30, 0.03)]
+        switcher, _dm, gesture, recover_fn = self._make_switcher(
+            [obs_search_reel, obs_feed, obs_profile]
+        )
+        detector = MagicMock()
+        detector.classify_screen_state.return_value = ("search_video", ["search_reel_active"])
+        switcher.detector = detector
+
+        with patch("time.sleep", return_value=None):
+            ok, msg = switcher.switch_to_account("edmos3d", max_attempts=1)
+
+        self.assertTrue(ok)
+        self.assertIn("Already on @edmos3d", msg)
+        # Called once before Profile tap (to exit search_video) and once to return to feed
+        self.assertEqual(recover_fn.call_count, 2)
+        self.assertEqual(gesture.tap_at.call_count, 1)
+
+    def test_device_manager_skip_if_busy_returns_cached_screen(self):
+        from src.bridge.device_manager import DeviceManager
+
+        dm = DeviceManager(wda_url="http://127.0.0.1:8100")
+        cached = Image.new("RGB", (100, 200), color="blue")
+        dm._last_screenshot = cached
+        dm._last_screenshot_ts = 0.0  # stale
+        dm.client.is_busy = MagicMock(return_value=True)
+        dm.client.screenshot = MagicMock(side_effect=AssertionError("Should not call WDA while busy"))
+
+        result = dm.get_screen(max_age=3.0, skip_if_busy=True)
+        self.assertIs(result, cached)
+
 
 if __name__ == "__main__":
     unittest.main()

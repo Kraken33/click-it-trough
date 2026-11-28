@@ -106,7 +106,16 @@ class AccountSwitcher:
             if cy <= min_y:
                 continue
             raw_tokens = re.findall(r"@?[A-Za-z0-9_.]{2,36}", text)
-            for tok in raw_tokens:
+            # Also consider whitespace-collapsed full line when OCR inserts a space
+            # inside a handle (e.g. "edmos 3d" -> "edmos3d").
+            stripped = (text or "").strip()
+            candidates = list(raw_tokens)
+            if stripped and re.fullmatch(r"@?[A-Za-z0-9_.\s]{2,40}", stripped):
+                collapsed = normalize_handle(stripped)
+                if collapsed and collapsed not in [normalize_handle(t) for t in candidates]:
+                    candidates.append(collapsed)
+
+            for tok in candidates:
                 norm = normalize_handle(tok)
                 if not norm:
                     continue
@@ -143,9 +152,17 @@ class AccountSwitcher:
             return False, "Target account handle is empty"
 
         last_screen = None
+        app_open_failures = 0
         for attempt in range(1, max_attempts + 1):
             if self.ensure_app_open_fn:
-                self.ensure_app_open_fn()
+                opened = self.ensure_app_open_fn()
+                if opened is False:
+                    app_open_failures += 1
+                    logger.warning(
+                        f"[Attempt {attempt}/{max_attempts}] {platform_name} could not be verified open before switching to @{target}; skipping blind taps."
+                    )
+                    time.sleep(1.0)
+                    continue
 
             w, h = self._sync_screen_size()
             screen = self._capture_fresh_screen()
@@ -157,8 +174,29 @@ class AccountSwitcher:
 
             obs = self.ocr.extract_observations(screen) or []
 
-            # Step 1: Check if already on Profile of target account, otherwise tap Profile tab
+            # Step 0: If app is stuck on a sub-screen without the bottom tab bar
+            # (e.g. Search Reel with "Add comment...", comments drawer, modal, LIVE),
+            # recover to the main feed first so the Profile tab is actually reachable.
             current = self.detect_current_handle_from_observations(obs)
+            if not current and self.detector is not None and self.recover_to_feed_fn is not None:
+                try:
+                    raw_text = " ".join(o[0] for o in obs if o and o[0])
+                    state, _markers = self.detector.classify_screen_state(raw_text, obs)
+                    if state in ("search_video", "comments", "comment_input", "live", "ad_page", "popup", "keyboard"):
+                        logger.info(
+                            f"AccountSwitcher detected '{state}' before Profile tap; recovering to feed first..."
+                        )
+                        self.recover_to_feed_fn()
+                        time.sleep(0.8)
+                        recovered_screen = self._capture_fresh_screen()
+                        if recovered_screen is not None:
+                            last_screen = recovered_screen
+                            obs = self.ocr.extract_observations(recovered_screen) or []
+                            current = self.detect_current_handle_from_observations(obs)
+                except Exception as e:
+                    logger.debug(f"Pre-switch screen state check skipped: {e}")
+
+            # Step 1: Check if already on Profile of target account, otherwise tap Profile tab
             if not current:
                 px, py = self.find_profile_tab(obs)
                 self._tap(px * w, py * h)
@@ -170,6 +208,23 @@ class AccountSwitcher:
                     continue
                 profile_obs = self.ocr.extract_observations(profile_screen) or []
                 current = self.detect_current_handle_from_observations(profile_obs)
+                # Fallback: if Profile tap didn't land on a Profile screen, recover to feed and retry once
+                if not current and self.recover_to_feed_fn is not None:
+                    logger.info("Profile handle not detected after Profile tab tap; recovering to feed and retrying Profile tap...")
+                    self.recover_to_feed_fn()
+                    time.sleep(0.8)
+                    feed_screen = self._capture_fresh_screen()
+                    if feed_screen is not None:
+                        last_screen = feed_screen
+                        feed_obs = self.ocr.extract_observations(feed_screen) or []
+                        px2, py2 = self.find_profile_tab(feed_obs)
+                        self._tap(px2 * w, py2 * h)
+                        time.sleep(1.4)
+                        profile_screen = self._capture_fresh_screen()
+                        if profile_screen is not None:
+                            last_screen = profile_screen
+                            profile_obs = self.ocr.extract_observations(profile_screen) or []
+                            current = self.detect_current_handle_from_observations(profile_obs)
             else:
                 profile_obs = obs
 
@@ -216,6 +271,9 @@ class AccountSwitcher:
             self._tap(0.50 * w, 0.18 * h)
             time.sleep(0.6)
             logger.warning(f"[Attempt {attempt}/{max_attempts}] Account @{target} not found in switcher sheet")
+
+        if app_open_failures >= max_attempts:
+            return False, f"Could not open {platform_name} before switching to @{target}"
 
         if self.failure_reporter:
             try:

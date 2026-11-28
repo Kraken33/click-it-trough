@@ -4,12 +4,14 @@ import {
   BookMarked,
   Bug,
   Layers,
+  Plus,
   RefreshCw,
   Search,
   ShieldCheck,
   Smartphone,
   Stethoscope,
   Sparkles,
+  Wifi,
 } from 'lucide-react';
 import { BRAND } from '../../config/brand';
 import type { DeviceRecord } from '../../types';
@@ -38,6 +40,7 @@ interface SidebarProps {
   onDiscoverDevices: () => void;
   onOpenDoctor: () => void;
   onOpenOnboarding: () => void;
+  onOpenAddIphone: (deviceId?: string) => void;
 }
 
 export function Sidebar({
@@ -54,6 +57,7 @@ export function Sidebar({
   onDiscoverDevices,
   onOpenDoctor,
   onOpenOnboarding,
+  onOpenAddIphone,
 }: SidebarProps) {
   const navItems: Array<{
     id: WorkspaceSection;
@@ -192,15 +196,25 @@ export function Sidebar({
             <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
               My iPhones
             </span>
-            <button
-              type="button"
-              onClick={onDiscoverDevices}
-              disabled={isDiscovering}
-              title="Scan USB for connected iPhones"
-              className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/8 transition cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isDiscovering ? 'animate-spin text-cyan-400' : ''}`} />
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => onOpenAddIphone()}
+                title="Add & set up a new iPhone"
+                className="px-1.5 py-0.5 rounded-lg text-[10px] font-semibold bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 inline-flex items-center gap-0.5 transition cursor-pointer"
+              >
+                <Plus className="w-3 h-3" /> Add
+              </button>
+              <button
+                type="button"
+                onClick={onDiscoverDevices}
+                disabled={isDiscovering}
+                title="Scan USB & Wi-Fi for connected iPhones"
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/8 transition cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isDiscovering ? 'animate-spin text-cyan-400' : ''}`} />
+              </button>
+            </div>
           </div>
 
           <div className="space-y-1.5">
@@ -231,15 +245,29 @@ export function Sidebar({
                         dev.wda_alive ? 'bg-emerald-400' : 'bg-slate-600'
                       }`}
                     />
-                    <Smartphone className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
+                    {dev.connection_type === 'wifi' ? (
+                      <Wifi className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0" />
+                    ) : (
+                      <Smartphone className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
+                    )}
                     <span className="text-xs font-semibold text-slate-200 truncate flex-1">
                       {dev.name}
                     </span>
-                    {isRunning && (
+                    {isRunning ? (
                       <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-semibold">
                         Live
                       </span>
-                    )}
+                    ) : !dev.wda_alive && dev.device_id !== 'default' ? (
+                      <span
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenAddIphone(dev.device_id);
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[10px] font-semibold"
+                      >
+                        Set Up
+                      </span>
+                    ) : null}
                   </button>
 
                   {isSelectedDev && dev.accounts.length > 0 && (

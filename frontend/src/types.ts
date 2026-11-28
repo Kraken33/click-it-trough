@@ -266,6 +266,7 @@ export interface DeviceRecord {
   enabled: boolean;
   wda_alive: boolean;
   usb_connected: boolean;
+  connection_type?: 'usb' | 'wifi' | string;
   wda_launch?: {
     status: string;
     last_error?: string;

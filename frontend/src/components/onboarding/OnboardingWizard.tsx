@@ -7,6 +7,7 @@ import {
   Rocket,
   Smartphone,
   Sparkles,
+  Wifi,
   X,
 } from 'lucide-react';
 import { BRAND } from '../../config/brand';
@@ -20,6 +21,7 @@ interface OnboardingWizardProps {
   onClose: () => void;
   onDiscoverDevices: () => Promise<void>;
   onLaunchWda: (deviceId: string) => Promise<void>;
+  onConnectWifi: (address: string, name?: string) => Promise<{ ok: boolean; error?: string }>;
   onInstallStarterPack: (pack: StarterNichePack) => Promise<void>;
   onTestSwipe: () => Promise<void>;
   onStartWarming: () => Promise<void>;
@@ -32,6 +34,7 @@ export function OnboardingWizard({
   onClose,
   onDiscoverDevices,
   onLaunchWda,
+  onConnectWifi,
   onInstallStarterPack,
   onTestSwipe,
   onStartWarming,
@@ -39,6 +42,9 @@ export function OnboardingWizard({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
   const [step, setStep] = useState<number>(0);
+  const [connectMode, setConnectMode] = useState<'usb' | 'wifi'>('usb');
+  const [wifiIp, setWifiIp] = useState('');
+  const [wifiErr, setWifiErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [selectedPackId, setSelectedPackId] = useState<string>(STARTER_NICHE_PACKS[0].id);
   const [installedPack, setInstalledPack] = useState<string | null>(null);
@@ -167,29 +173,93 @@ export function OnboardingWizard({
         <div className="p-6 overflow-y-auto space-y-4">
           {step === 0 && (
             <div className="space-y-4">
-              <div className="p-4 rounded-2xl bg-white/[0.02] border border-white/8 space-y-2.5 text-xs text-slate-300">
-                <div className="font-semibold text-white flex items-center gap-2">
-                  <Smartphone className="w-4 h-4 text-indigo-400" />
-                  1. Plug in your iPhone via USB
-                </div>
-                <ol className="list-decimal list-inside space-y-1.5 text-slate-400 leading-relaxed">
-                  <li>Connect your iPhone to your Mac using a USB cable and unlock the screen.</li>
-                  <li>Tap <strong className="text-slate-200">Trust This Computer</strong> when prompted.</li>
-                  <li>
-                    Ensure <strong className="text-slate-200">Developer Mode</strong> is ON in iPhone Settings &rarr; Privacy &amp; Security.
-                  </li>
-                </ol>
+              <div className="flex items-center gap-1.5 bg-[#0c0e15] border border-white/8 rounded-xl p-1 w-fit text-xs">
+                <button
+                  type="button"
+                  onClick={() => setConnectMode('usb')}
+                  className={`px-3 py-1.5 rounded-lg font-medium inline-flex items-center gap-1.5 transition cursor-pointer ${
+                    connectMode === 'usb' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Smartphone className="w-3.5 h-3.5" /> USB Cable
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConnectMode('wifi')}
+                  className={`px-3 py-1.5 rounded-lg font-medium inline-flex items-center gap-1.5 transition cursor-pointer ${
+                    connectMode === 'wifi' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Wifi className="w-3.5 h-3.5" /> Wi-Fi (Unplugged)
+                </button>
               </div>
+
+              {connectMode === 'usb' ? (
+                <div className="p-4 rounded-2xl bg-white/[0.02] border border-white/8 space-y-2.5 text-xs text-slate-300">
+                  <div className="font-semibold text-white flex items-center gap-2">
+                    <Smartphone className="w-4 h-4 text-indigo-400" />
+                    Plug in your iPhone via USB (one-time pairing)
+                  </div>
+                  <ol className="list-decimal list-inside space-y-1.5 text-slate-400 leading-relaxed">
+                    <li>Connect your iPhone to your Mac using a USB cable and unlock the screen.</li>
+                    <li>Tap <strong className="text-slate-200">Trust This Computer</strong> when prompted.</li>
+                    <li>
+                      Enable <strong className="text-slate-200">Developer Mode</strong> in iPhone Settings &rarr; Privacy &amp; Security. After pairing once, you can switch to Wi-Fi anytime.
+                    </li>
+                  </ol>
+                </div>
+              ) : (
+                <div className="p-4 rounded-2xl bg-white/[0.02] border border-cyan-500/25 space-y-3 text-xs text-slate-300">
+                  <div className="font-semibold text-white flex items-center gap-2">
+                    <Wifi className="w-4 h-4 text-cyan-400" />
+                    Connect over Wi-Fi (same network)
+                  </div>
+                  <p className="text-slate-400 leading-relaxed">
+                    Already paired once via USB? Enter your iPhone&apos;s Wi-Fi IP address (Settings &rarr; Wi-Fi &rarr; &ldquo;i&rdquo;) to connect wirelessly with no cable.
+                  </p>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={wifiIp}
+                      onChange={(e) => setWifiIp(e.target.value)}
+                      placeholder="e.g. 192.168.1.42"
+                      className="flex-1 bg-[#0b0d14] border border-white/12 rounded-xl px-3 py-2 text-xs text-white font-mono outline-none focus:border-cyan-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || !wifiIp.trim()}
+                      onClick={async () => {
+                        setBusy(true);
+                        setWifiErr(null);
+                        try {
+                          const res = await onConnectWifi(wifiIp.trim());
+                          if (res.ok) {
+                            setStep(2);
+                          } else {
+                            setWifiErr(res.error || 'Could not reach iPhone over Wi-Fi.');
+                          }
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      {busy ? 'Connecting...' : 'Connect Wi-Fi'}
+                    </button>
+                  </div>
+                  {wifiErr && <p className="text-[11px] text-rose-300">{wifiErr}</p>}
+                </div>
+              )}
 
               <div className="flex items-center justify-between p-3.5 rounded-xl bg-[#0c0e15] border border-white/8">
                 <div className="text-xs">
                   {hasRealDevice || bridgeReady ? (
                     <span className="text-emerald-300 font-semibold inline-flex items-center gap-2">
                       <CheckCircle2 className="w-4 h-4" />
-                      Detected: {realDevice?.name || 'iPhone'}
+                      Detected: {realDevice?.name || 'iPhone'} ({realDevice?.connection_type === 'wifi' ? 'Wi-Fi' : 'USB'})
                     </span>
                   ) : (
-                    <span className="text-slate-400">No USB iPhone detected yet.</span>
+                    <span className="text-slate-400">No iPhone detected yet.</span>
                   )}
                 </div>
                 <button
@@ -206,7 +276,7 @@ export function OnboardingWizard({
                   className="px-3.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-white border border-white/10 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin text-indigo-400' : ''}`} />
-                  Scan USB
+                  Scan USB &amp; Wi-Fi
                 </button>
               </div>
             </div>

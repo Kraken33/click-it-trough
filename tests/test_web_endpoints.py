@@ -1,12 +1,18 @@
+import os
+import shutil
+import tempfile
 import unittest
 from unittest.mock import MagicMock
 from fastapi.testclient import TestClient
 
+from src.storage.session_db import SessionDatabase
 from src.web.app import create_app
 
 
 class TestWebAuthorEndpoints(unittest.TestCase):
     def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db = SessionDatabase(db_path=os.path.join(self.temp_dir, "web_endpoints.db"))
         self.device_mgr = MagicMock()
         self.runner = MagicMock()
         self.config = {
@@ -17,8 +23,12 @@ class TestWebAuthorEndpoints(unittest.TestCase):
             runner=self.runner,
             device_manager=self.device_mgr,
             config=self.config,
+            db=self.db,
         )
         self.client = TestClient(self.app)
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_author_profile_endpoint(self):
         self.runner.test_author_profile.return_value = {
@@ -91,6 +101,59 @@ class TestWebAuthorEndpoints(unittest.TestCase):
         self.runner.stats.state = "RUNNING"
         res_blocked = self.client.post("/api/actions/touch", json={"action": "tap", "x": 0.5, "y": 0.5})
         self.assertEqual(res_blocked.status_code, 409)
+
+    def test_wifi_url_normalization_and_connect_endpoint(self):
+        from unittest.mock import patch
+        from src.bridge.device_discovery import normalize_wifi_wda_url, is_wifi_wda_url
+
+        self.assertEqual(normalize_wifi_wda_url("192.168.1.42"), "http://192.168.1.42:8100")
+        self.assertEqual(normalize_wifi_wda_url("http://192.168.1.42:8200"), "http://192.168.1.42:8200")
+        self.assertTrue(is_wifi_wda_url("http://192.168.1.42:8100"))
+        self.assertFalse(is_wifi_wda_url("http://127.0.0.1:8100"))
+
+        with patch("src.bridge.device_discovery.probe_wifi_endpoint") as mock_probe:
+            mock_probe.return_value = {
+                "reachable": True,
+                "wda_url": "http://192.168.1.42:8100",
+                "udid": "WIFI-UDID-1",
+                "ios_version": "18.1",
+                "screen_size": {"width": 393, "height": 852},
+            }
+            res = self.client.post(
+                "/api/devices/connect-wifi",
+                json={"address": "192.168.1.42", "name": "Studio iPhone"},
+            )
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertTrue(data["reachable"])
+            self.assertEqual(data["device"]["device_id"], "WIFI-UDID-1")
+            self.assertEqual(data["device"]["wda_url"], "http://192.168.1.42:8100")
+
+        with patch("src.bridge.device_discovery.probe_wifi_endpoint") as mock_probe:
+            mock_probe.return_value = {"reachable": False, "wda_url": "http://192.168.1.99:8100", "error": "Unreachable"}
+            res_fail = self.client.post("/api/devices/connect-wifi", json={"address": "192.168.1.99"})
+            self.assertEqual(res_fail.status_code, 502)
+
+    def test_wda_install_error_classifier_and_setup_status(self):
+        from src.bridge.device_discovery import classify_wda_install_error
+
+        cert = classify_wda_install_error("Error: Developer App Certificate is not trusted on device")
+        self.assertIsNotNone(cert)
+        self.assertEqual(cert["code"], "trust_certificate")
+
+        dev_mode = classify_wda_install_error("Developer Mode is disabled on this iPhone")
+        self.assertIsNotNone(dev_mode)
+        self.assertEqual(dev_mode["code"], "developer_mode")
+
+        signing = classify_wda_install_error('Signing for "WebDriverAgentRunner" requires a development team.')
+        self.assertIsNotNone(signing)
+        self.assertEqual(signing["code"], "xcode_signing")
+
+        res = self.client.get("/api/devices/default/setup-status")
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertIn("wda_alive", data)
+        self.assertIn("wda_launch", data)
 
 
 if __name__ == "__main__":
