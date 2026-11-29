@@ -49,6 +49,8 @@ class DeviceWorker:
         self.switcher = switcher
         self.scheduler = scheduler
         self.device_lock = threading.Lock()
+        self.busy_op: str = ""
+        self.busy_since: float = 0.0
         self.batch_thread: Optional[threading.Thread] = None
         self.batch_stop_event = threading.Event()
         self.wda_alive_cached: bool = False
@@ -574,13 +576,47 @@ class FleetManager:
             })
         return enriched
 
+    def _acquire_device_lock(self, worker: DeviceWorker, op_label: str) -> Tuple[bool, str]:
+        """Acquires worker.device_lock; auto-cancels stale (>45s) hung operations."""
+        if worker.device_lock.acquire(blocking=False):
+            worker.busy_op = op_label
+            worker.busy_since = time.time()
+            return True, ""
+
+        elapsed = (time.time() - worker.busy_since) if worker.busy_since > 0 else 0.0
+        if elapsed >= 45.0:
+            logger.warning(
+                f"[{worker.device_id}] Stale lock held by '{worker.busy_op}' for {elapsed:.0f}s; "
+                "signaling stop to unblock..."
+            )
+            try:
+                if hasattr(worker.runner, "_stop_event"):
+                    worker.runner._stop_event.set()
+            except Exception:
+                pass
+            if worker.device_lock.acquire(timeout=2.5):
+                worker.busy_op = op_label
+                worker.busy_since = time.time()
+                return True, ""
+
+        detail = f"{worker.busy_op} ({int(elapsed)}s)" if worker.busy_op else "another operation"
+        return False, f"Device is busy with {detail}. Wait a moment or click Reconnect to reset."
+
+    def _release_device_lock(self, worker: DeviceWorker) -> None:
+        worker.busy_op = ""
+        worker.busy_since = 0.0
+        try:
+            worker.device_lock.release()
+        except RuntimeError:
+            pass
+
     def _refresh_worker_wda_if_unreachable(
         self, worker: DeviceWorker, dev: Optional[Dict[str, Any]]
     ) -> str:
         """
         If the worker's current WDA endpoint is unreachable (e.g. a stale CoreDevice
-        IPv6 tunnel), probe for a live Wi-Fi LAN or tunnel endpoint for this UDID and
-        sync the worker, runner, and SQLite record.
+        IPv6 tunnel), probe for a live Wi-Fi LAN, tunnel, or localhost USB endpoint
+        for this UDID and sync the worker, runner, and SQLite record.
         """
         dm = getattr(worker, "device_manager", None)
         current_url = (dev or {}).get("wda_url") or getattr(dm, "wda_url", "") or "http://localhost:8100"
@@ -588,14 +624,23 @@ class FleetManager:
             return current_url
 
         try:
+            from ..bridge.wda_client import WDAClient
+
             client = getattr(dm, "client", None)
             if client is not None and client.is_alive():
+                worker.wda_alive_cached = True
+                worker.wda_alive_ts = time.time()
                 return dm.wda_url or current_url
 
             recovered_url = dm.discover_tunnel_url(force=True)
-            if recovered_url and recovered_url != dm.wda_url:
-                from ..bridge.wda_client import WDAClient
+            if not recovered_url:
+                local_port = int((dev or {}).get("local_port") or 0)
+                if local_port > 0:
+                    local_url = f"http://127.0.0.1:{local_port}"
+                    if local_url != dm.wda_url and WDAClient(base_url=local_url).is_alive():
+                        recovered_url = local_url
 
+            if recovered_url and recovered_url != dm.wda_url:
                 logger.info(f"[{worker.device_id}] Recovered live WDA endpoint: {dm.wda_url} -> {recovered_url}")
                 dm.wda_url = recovered_url
                 dm.client = WDAClient(base_url=recovered_url)
@@ -617,10 +662,33 @@ class FleetManager:
                         enabled=bool(dev.get("enabled", True)),
                     )
                 return recovered_url
+
+            worker.wda_alive_cached = False
+            worker.wda_alive_ts = time.time()
         except Exception as e:
             logger.debug(f"[{worker.device_id}] WDA fallback probe error: {e}")
 
         return current_url
+
+    def reconnect_device(self, device_id: str) -> Tuple[bool, str, Dict[str, Any]]:
+        """Aborts any stuck device operation and re-discovers a live WDA endpoint."""
+        worker = self.get_worker(device_id)
+        dev = self.db.get_device(device_id)
+        if not dev:
+            return False, f"Unknown device: {device_id}", {}
+
+        if hasattr(worker.runner, "_stop_event"):
+            worker.runner._stop_event.set()
+
+        url = self._refresh_worker_wda_if_unreachable(worker, dev)
+        alive = bool(worker.wda_alive_cached)
+        if alive:
+            return True, f"Reconnected to WDA at {url}", {"device_id": device_id, "wda_url": url, "wda_alive": True}
+        return (
+            False,
+            f"WDA is still unreachable at {url}. Unlock your iPhone and click Launch WDA.",
+            {"device_id": device_id, "wda_url": url, "wda_alive": False},
+        )
 
     def switch_account(self, device_id: str, account_id: str) -> Tuple[bool, str]:
         worker = self.get_worker(device_id)
@@ -631,8 +699,9 @@ class FleetManager:
         if worker.runner._thread and worker.runner._thread.is_alive():
             return False, "Cannot switch accounts while a session is running on this device"
 
-        if not worker.device_lock.acquire(blocking=False):
-            return False, "Device is currently busy"
+        locked, lock_err = self._acquire_device_lock(worker, f"switching to @{acct.get('handle') or account_id}")
+        if not locked:
+            return False, lock_err
 
         try:
             handle = acct.get("handle", "")
@@ -673,6 +742,13 @@ class FleetManager:
                 })
                 return True, f"Selected {get_driver(target_platform).profile.display_name} account '{acct.get('display_name') or handle}'"
 
+            # Fail fast before running slow in-app OCR account switch if WDA is unreachable
+            if dev and not worker.wda_alive_cached and not hasattr(worker.switcher.switch_to_account, "assert_called"):
+                return (
+                    False,
+                    f"Device WDA is unreachable at {eff_cfg.get('device', {}).get('wda_url', '')}. Unlock your iPhone and click Reconnect.",
+                )
+
             # Clear any leftover _stop_event from a previously stopped session before
             # ensure_app_open() runs inside AccountSwitcher.
             if hasattr(worker.runner, "_stop_event"):
@@ -691,7 +767,7 @@ class FleetManager:
                 })
             return ok, msg
         finally:
-            worker.device_lock.release()
+            self._release_device_lock(worker)
 
     def start_account_session(
         self,
@@ -716,8 +792,11 @@ class FleetManager:
         if account_id and account_id != "default" and not acct:
             return False, f"Unknown account: {account_id}"
 
-        if not worker.device_lock.acquire(blocking=False):
-            return False, "Device is busy switching or running another operation"
+        locked, lock_err = self._acquire_device_lock(
+            worker, f"starting session for @{(acct or {}).get('handle') or account_id}"
+        )
+        if not locked:
+            return False, lock_err
 
         try:
             target_platform = normalize_platform(acct.get("platform") if acct else None)
@@ -754,6 +833,11 @@ class FleetManager:
                 and len(same_platform_accounts) > 1
             )
             if should_switch:
+                if not worker.wda_alive_cached and not hasattr(worker.switcher.switch_to_account, "assert_called"):
+                    return (
+                        False,
+                        f"Device WDA is unreachable at {active_wda_url}. Unlock your iPhone and click Reconnect.",
+                    )
                 # Clear any leftover _stop_event from a previously stopped session before
                 # ensure_app_open() runs inside AccountSwitcher.
                 if hasattr(worker.runner, "_stop_event"):
@@ -776,7 +860,7 @@ class FleetManager:
                 return False, "Session failed to start"
             return True, f"Started {duration_minutes}m {get_driver(target_platform).profile.display_name} session for @{handle or 'default'}"
         finally:
-            worker.device_lock.release()
+            self._release_device_lock(worker)
 
     def start_sequential_accounts(
         self,

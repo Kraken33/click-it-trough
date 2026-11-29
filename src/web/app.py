@@ -712,6 +712,11 @@ def create_app(
         db.delete_device(device_id)
         return {"status": "ok", "deleted": device_id}
 
+    @app.post("/api/devices/{device_id}/reconnect")
+    def reconnect_device_wda(device_id: str):
+        ok, msg, details = fleet_manager.reconnect_device(device_id)
+        return {"status": "ok" if ok else "error", "message": msg, **details}
+
     @app.post("/api/devices/{device_id}/launch-wda")
     def launch_device_wda(device_id: str):
         return wda_launcher.launch(device_id)

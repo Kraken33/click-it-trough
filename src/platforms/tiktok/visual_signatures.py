@@ -158,7 +158,7 @@ def build_tiktok_visual_verifier(
         PageSignature(
             state="comment_input",
             probes=[kb_grid, dimmed_sheet],
-            veto_probes=[bottom_nav_dark, comment_pill, grid_2col, white_top_bar],
+            veto_probes=[bottom_nav_dark, grid_2col, white_top_bar],
             min_score=0.72,
         ),
         PageSignature(

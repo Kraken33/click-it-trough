@@ -216,11 +216,11 @@ MODEL_TO_PROFILE: Dict[str, str] = {
     "iphone14,5": "iphone_390x844",
     "iphone14,2": "iphone_390x844",
     "iphone14,7": "iphone_390x844",
+    "iphone17,5": "iphone_390x844",  # iPhone 16e (390x844 / 1170x2532 Notch)
     "iphone15,2": "iphone_393x852",
     "iphone15,4": "iphone_393x852",
     "iphone16,1": "iphone_393x852",
     "iphone17,3": "iphone_393x852",  # iPhone 16
-    "iphone17,5": "iphone_393x852",  # iPhone 16e
     "iphone15,3": "iphone_430x932",
     "iphone15,5": "iphone_430x932",
     "iphone16,2": "iphone_430x932",
