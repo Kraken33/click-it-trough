@@ -17,6 +17,8 @@ import type {
   SavedSession,
   SeedProfile,
   SessionStats,
+  WarmingStageConfig,
+  WarmingStageId,
 } from './types';
 import { BRAND } from './config/brand';
 import type { StarterNichePack } from './config/starterPacks';
@@ -754,6 +756,57 @@ function DashboardShell() {
     } catch {
       fetchConfig();
     }
+  };
+
+  const handleSaveStagesAsDefault = async (
+    stages: Record<WarmingStageId, WarmingStageConfig>,
+    applyToAll: boolean
+  ) => {
+    const res = await fetch('/api/config/warming-stages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stages, apply_to_all_accounts: applyToAll }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to save workspace stage defaults' }));
+      toast({ tone: 'error', title: 'Save default failed', description: err.detail });
+      return;
+    }
+    const data = await res.json();
+    await Promise.all([fetchConfig(), fetchDevices()]);
+    toast({
+      tone: 'success',
+      title: 'Workspace stage defaults updated',
+      description: applyToAll
+        ? `Saved to default_config.yaml and applied across accounts (${data.accounts_updated || 0} reset to inherit).`
+        : 'Saved to default_config.yaml for future accounts.',
+    });
+  };
+
+  const handleResetStagesToDefaults = async () => {
+    const curAid = selectedAccountIdRef.current;
+    if (!curAid) return;
+    const res = await fetch(`/api/accounts/${encodeURIComponent(curAid)}/warming-stages/reset`, {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to reset warming stages' }));
+      toast({ tone: 'error', title: 'Reset failed', description: err.detail });
+      return;
+    }
+    const data = await res.json();
+    if (data.config) {
+      setConfig(data.config);
+      setSavedConfigSnapshot(JSON.stringify(data.config));
+    }
+    await fetchDevices();
+    toast({
+      tone: 'info',
+      title: 'Warming stages reset',
+      description: selectedAccount
+        ? `@${selectedAccount.handle} now inherits workspace stage defaults.`
+        : 'Now inheriting workspace stage defaults.',
+    });
   };
 
   // Seed profile & starter pack actions
@@ -1508,6 +1561,14 @@ function DashboardShell() {
                           setConfig(updated);
                           handleSaveConfig(updated);
                         }}
+                        onOpenStageConfig={() => {
+                          setActiveSection('strategy');
+                          setTimeout(() => {
+                            document
+                              .getElementById('warming-stages-section')
+                              ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                          }, 60);
+                        }}
                         onAssignSeedProfile={handleAssignSeedProfile}
                         onSaveSeedsAsProfile={handleSaveCurrentSeedsAsProfile}
                         onOpenNicheLibrary={(pid) => {
@@ -1544,9 +1605,12 @@ function DashboardShell() {
                         account={selectedAccount}
                         device={selectedDevice}
                         platformMeta={activePlatformMeta}
+                        warmingStage={activeWarmingStage}
                         onChangeConfig={setConfig}
                         onSaveConfig={() => handleSaveConfig()}
                         onDiscardChanges={handleDiscardConfig}
+                        onSaveStagesAsDefault={handleSaveStagesAsDefault}
+                        onResetStagesToDefaults={handleResetStagesToDefaults}
                       />
                     )}
 

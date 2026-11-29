@@ -291,6 +291,20 @@ class FleetManager:
             eff.setdefault("scheduler", {})
             eff["scheduler"]["windows"] = copy.deepcopy(acct_overrides["scheduler"]["windows"])
 
+        if (
+            isinstance(acct_overrides.get("warming"), dict)
+            and isinstance(acct_overrides["warming"].get("stages"), dict)
+        ):
+            eff.setdefault("warming", {})
+            eff["warming"].setdefault("stages", {})
+            for sid, st_ov in acct_overrides["warming"]["stages"].items():
+                if not isinstance(st_ov, dict):
+                    continue
+                eff["warming"]["stages"].setdefault(sid, {})
+                for subkey in ("probabilities", "dwell_time"):
+                    if subkey in st_ov and isinstance(st_ov[subkey], dict):
+                        eff["warming"]["stages"][sid][subkey] = copy.deepcopy(st_ov[subkey])
+
         seed_profile_id = str(acct.get("seed_profile_id") or "").strip() if acct else ""
         if seed_profile_id and hasattr(self.db, "get_seed_profile"):
             profile = self.db.get_seed_profile(seed_profile_id)

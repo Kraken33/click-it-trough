@@ -12,6 +12,12 @@ import {
   UserPlus,
   Zap,
 } from 'lucide-react';
+import {
+  STAGE_ORDER,
+  computeStageSessionRanges,
+  formatFollowSummary,
+  resolveStagesMap,
+} from '../../config/warmingStages';
 import type { AccountProfile, SessionStats, WarmingStageInfo } from '../../types';
 import type { PlatformMeta } from '../../utils/platform';
 
@@ -70,6 +76,17 @@ export function LiveWorkspaceTab({
 
   const todayLikes = (account?.today_usage?.likes_count ?? 0) + (stats.state === 'RUNNING' ? stats.likes_count : 0);
   const maxDailyLikes = config?.safety?.max_daily_likes ?? account?.daily_limits?.max_daily_likes ?? 30;
+
+  const stagesMap = resolveStagesMap(config);
+  const stageSessionRanges = computeStageSessionRanges(stagesMap);
+  const activeStageKey =
+    warmingStage?.stage_id && STAGE_ORDER.includes(warmingStage.stage_id as any)
+      ? (warmingStage.stage_id as keyof typeof stagesMap)
+      : 'stage_1_seed';
+  const activeStageCfg = stagesMap[activeStageKey];
+  const idleFollowTarget = activeStageCfg.follow.enabled
+    ? activeStageCfg.follow.follows_per_session_max
+    : 0;
 
   const stageIdx =
     warmingStage?.stage_id === 'stage_3_maintain'
@@ -178,9 +195,9 @@ export function LiveWorkspaceTab({
         )}
         <span className="px-2.5 py-1 rounded-lg bg-[#10121b] border border-white/8 text-slate-300 inline-flex items-center gap-1.5 tabular-nums">
           <UserPlus className="w-3.5 h-3.5 text-emerald-400" />
-          Follow Target:{' '}
+          {platformMeta.followLabel} Target:{' '}
           <strong className="text-white">
-            {stats.follows_count}/{stats.session_follow_target || (config?.follow?.follows_per_session_max ?? 2)}
+            {stats.follows_count}/{stats.state === 'RUNNING' ? stats.session_follow_target : idleFollowTarget}
           </strong>
         </span>
         <span className="px-2.5 py-1 rounded-lg bg-[#10121b] border border-white/8 text-slate-400 inline-flex items-center gap-1.5 tabular-nums">
@@ -220,16 +237,15 @@ export function LiveWorkspaceTab({
         </div>
 
         <div className="grid grid-cols-3 gap-2">
-          {[
-            { title: '1. Cold Seed', desc: '80% Search · 0–5 sessions' },
-            { title: '2. Algorithm Blend', desc: '55% Search · 6–15 sessions' },
-            { title: '3. Ready to Post', desc: '30% Search · 16+ sessions' },
-          ].map((st, idx) => {
+          {STAGE_ORDER.map((sid, idx) => {
+            const st = stagesMap[sid];
+            const pct = Math.round(st.search_time_ratio * 100);
+            const followText = formatFollowSummary(st, platformMeta.followPluralLabel.toLowerCase());
             const done = idx < stageIdx;
             const current = idx === stageIdx;
             return (
               <div
-                key={st.title}
+                key={sid}
                 className={`p-2.5 rounded-xl border text-xs ${
                   current
                     ? 'bg-indigo-500/12 border-indigo-500/35 text-white'
@@ -240,9 +256,16 @@ export function LiveWorkspaceTab({
               >
                 <div className="font-semibold flex items-center gap-1.5">
                   {done && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />}
-                  <span className="truncate">{st.title}</span>
+                  <span className="truncate">
+                    {idx + 1}. {st.label}
+                  </span>
                 </div>
-                <div className="text-[11px] text-slate-400 mt-0.5 truncate">{st.desc}</div>
+                <div className="text-[11px] text-slate-400 mt-0.5 truncate tabular-nums">
+                  {pct}% Search · {stageSessionRanges[sid]}
+                </div>
+                <div className="text-[10px] text-emerald-300/80 mt-0.5 truncate tabular-nums">
+                  {followText}
+                </div>
               </div>
             );
           })}

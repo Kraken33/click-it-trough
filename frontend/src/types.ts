@@ -5,10 +5,80 @@ export interface NicheSuggestions {
   target_keywords: Array<{ keyword: string; reason: string }>;
 }
 
+export type WarmingStageId = 'stage_1_seed' | 'stage_2_blend' | 'stage_3_maintain';
+
+export interface WarmingStageFollowConfig {
+  enabled: boolean;
+  follows_per_session_min: number;
+  follows_per_session_max: number;
+  follow_probability_min: number;
+  follow_probability_max: number;
+}
+
+export interface WarmingStageProbabilitiesOverride {
+  like_base_min?: number;
+  like_base_max?: number;
+  like_base?: number;
+  like_niche_min?: number;
+  like_niche_max?: number;
+  like_niche?: number;
+  favorite_base_min?: number;
+  favorite_base_max?: number;
+  favorite_base?: number;
+  favorite_niche_min?: number;
+  favorite_niche_max?: number;
+  favorite_niche?: number;
+  comment_drawer_base_min?: number;
+  comment_drawer_base_max?: number;
+  comment_drawer_view_base?: number;
+  comment_drawer_niche_min?: number;
+  comment_drawer_niche_max?: number;
+  comment_drawer_view_niche?: number;
+}
+
+export interface WarmingStageDwellOverride {
+  min_seconds?: number;
+  max_seconds?: number;
+  mean_seconds?: number;
+  niche_match_multiplier_min?: number;
+  niche_match_multiplier_max?: number;
+  niche_match_multiplier?: number;
+}
+
+export interface WarmingStageConfig {
+  label: string;
+  min_sessions: number;
+  search_time_ratio: number;
+  search_blocks_min: number;
+  search_blocks_max: number;
+  videos_per_term_min: number;
+  videos_per_term_max: number;
+  search_dwell_min_sec: number;
+  search_dwell_max_sec: number;
+  follow: WarmingStageFollowConfig;
+  probabilities: WarmingStageProbabilitiesOverride;
+  dwell_time: WarmingStageDwellOverride;
+}
+
+export interface WarmingStageSummaryItem {
+  stage_id: WarmingStageId | string;
+  label: string;
+  min_sessions: number;
+  max_sessions: number | null;
+  search_ratio_percent: number;
+  fyp_ratio_percent: number;
+  follow_enabled: boolean;
+  follows_per_session_min: number;
+  follows_per_session_max: number;
+  has_probabilities_override?: boolean;
+  has_dwell_override?: boolean;
+}
+
 export interface WarmingStageInfo {
-  stage_id: 'stage_1_seed' | 'stage_2_blend' | 'stage_3_maintain' | string;
+  stage_id: WarmingStageId | string;
   label: string;
   completed_sessions: number;
+  min_sessions?: number;
   search_time_ratio: number;
   search_ratio_percent: number;
   fyp_ratio_percent: number;
@@ -18,6 +88,10 @@ export interface WarmingStageInfo {
   videos_per_term_max: number;
   search_dwell_min_sec: number;
   search_dwell_max_sec: number;
+  follow?: WarmingStageFollowConfig;
+  probabilities_overrides?: WarmingStageProbabilitiesOverride;
+  dwell_time_overrides?: WarmingStageDwellOverride;
+  all_stages?: WarmingStageSummaryItem[];
   stage_override: string;
   is_override: boolean;
   next_stage_id: string | null;

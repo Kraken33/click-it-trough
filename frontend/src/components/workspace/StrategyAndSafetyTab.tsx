@@ -18,10 +18,17 @@ import {
   detectActivePreset,
   type StrategyPreset,
 } from '../../config/presets';
-import type { AccountProfile, DeviceRecord } from '../../types';
+import type {
+  AccountProfile,
+  DeviceRecord,
+  WarmingStageConfig,
+  WarmingStageId,
+  WarmingStageInfo,
+} from '../../types';
 import { getPlatformMeta, type PlatformMeta } from '../../utils/platform';
 import { Accordion } from '../ui/Accordion';
 import { RangeField } from '../ui/RangeField';
+import { WarmingStagesEditor } from './WarmingStagesEditor';
 
 interface StrategyAndSafetyTabProps {
   config: any;
@@ -30,9 +37,15 @@ interface StrategyAndSafetyTabProps {
   account: AccountProfile | null;
   device: DeviceRecord | null;
   platformMeta: PlatformMeta;
+  warmingStage: WarmingStageInfo | null;
   onChangeConfig: (next: any) => void;
   onSaveConfig: () => Promise<void>;
   onDiscardChanges: () => void;
+  onSaveStagesAsDefault: (
+    stages: Record<WarmingStageId, WarmingStageConfig>,
+    applyToAll: boolean
+  ) => Promise<void>;
+  onResetStagesToDefaults: () => Promise<void>;
 }
 
 const DEFAULT_WINDOWS: Array<{ key: string; label: string; defaultStart: string; defaultEnd: string }> = [
@@ -48,9 +61,12 @@ export function StrategyAndSafetyTab({
   account,
   device,
   platformMeta,
+  warmingStage,
   onChangeConfig,
   onSaveConfig,
   onDiscardChanges,
+  onSaveStagesAsDefault,
+  onResetStagesToDefaults,
 }: StrategyAndSafetyTabProps) {
   if (!config) return null;
 
@@ -178,6 +194,17 @@ export function StrategyAndSafetyTab({
           })}
         </div>
       </div>
+
+      {/* 1.5. Configurable 3-Stage Warming Parameters */}
+      <WarmingStagesEditor
+        config={config}
+        account={account}
+        platformMeta={platformMeta}
+        warmingStage={warmingStage}
+        onChangeConfig={onChangeConfig}
+        onSaveStagesAsDefault={onSaveStagesAsDefault}
+        onResetStagesToDefaults={onResetStagesToDefaults}
+      />
 
       {/* 2. Daily Safety Limits (Editable) */}
       <div className="p-4 rounded-2xl bg-[#10121b] border border-white/8 space-y-4">
@@ -498,8 +525,8 @@ export function StrategyAndSafetyTab({
 
       {/* 4. Advanced Biometric & Probability Tuning (Collapsed by Default) */}
       <Accordion
-        title="Advanced: Biometric Dwell & Engagement Tuning"
-        subtitle="Fine-tune individual watch durations, like/save probabilities, comment behavior, and follow limits"
+        title="Advanced: Account Baseline Dwell & Engagement"
+        subtitle="Baseline watch durations, like/save probabilities, and comment behavior inherited by warming stages without custom overrides"
         badge={
           <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-white/[0.05] text-slate-300 border border-white/10 inline-flex items-center gap-1">
             <Sliders className="w-3 h-3" /> Power Controls

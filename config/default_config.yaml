@@ -25,28 +25,52 @@ warming:
       search_blocks_max: 4
       videos_per_term_min: 8
       videos_per_term_max: 14
-      search_dwell_min_sec: 10
-      search_dwell_max_sec: 22
+      search_dwell_min_sec: 10.0
+      search_dwell_max_sec: 22.0
+      follow:
+        enabled: true
+        follows_per_session_min: 2
+        follows_per_session_max: 4
+        follow_probability_min: 0.55
+        follow_probability_max: 0.75
+      probabilities: {}
+      dwell_time: {}
     stage_2_blend:
       label: Algorithm Blend
       min_sessions: 6
-      search_time_ratio: 0.55
-      search_blocks_min: 2
-      search_blocks_max: 3
-      videos_per_term_min: 6
-      videos_per_term_max: 10
-      search_dwell_min_sec: 8
-      search_dwell_max_sec: 18
+      search_time_ratio: 0.35
+      search_blocks_min: 1
+      search_blocks_max: 2
+      videos_per_term_min: 5
+      videos_per_term_max: 9
+      search_dwell_min_sec: 8.0
+      search_dwell_max_sec: 18.0
+      follow:
+        enabled: true
+        follows_per_session_min: 0
+        follows_per_session_max: 1
+        follow_probability_min: 0.15
+        follow_probability_max: 0.3
+      probabilities: {}
+      dwell_time: {}
     stage_3_maintain:
       label: Organic Maintain
       min_sessions: 16
-      search_time_ratio: 0.3
-      search_blocks_min: 1
-      search_blocks_max: 2
-      videos_per_term_min: 4
-      videos_per_term_max: 8
-      search_dwell_min_sec: 7
-      search_dwell_max_sec: 15
+      search_time_ratio: 0.15
+      search_blocks_min: 0
+      search_blocks_max: 1
+      videos_per_term_min: 3
+      videos_per_term_max: 6
+      search_dwell_min_sec: 7.0
+      search_dwell_max_sec: 15.0
+      follow:
+        enabled: true
+        follows_per_session_min: 0
+        follows_per_session_max: 1
+        follow_probability_min: 0.05
+        follow_probability_max: 0.15
+      probabilities: {}
+      dwell_time: {}
 niche:
   seed_search_enabled: true
   seed_terms:

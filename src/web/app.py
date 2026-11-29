@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import copy
 import csv
 import io
 import json
@@ -21,7 +22,7 @@ from ..bridge.wda_client import WDAClient
 from ..engine.fleet_manager import DeviceWorker, FleetManager, deep_merge
 from ..engine.scheduler import DailyRoutineScheduler
 from ..engine.session_runner import SessionRunner
-from ..engine.warming_strategy import WarmingStrategyResolver
+from ..engine.warming_strategy import WarmingStrategyResolver, normalize_stages_payload
 from ..platforms.base import normalize_platform
 from ..platforms.registry import list_platforms
 from ..safety.failure_reporter import render_markdown_report, safe_delete_report_dir
@@ -39,6 +40,32 @@ def deep_update(base: dict, update: dict) -> dict:
         else:
             base[k] = v
     return base
+
+
+def _replace_warming_stage_subdicts(
+    target_cfg: Dict[str, Any],
+    payload: Dict[str, Any],
+    base_stages: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Ensure warming.stages sub-dicts (probabilities, dwell_time) replace cleanly and normalize bounds."""
+    warming_payload = payload.get("warming")
+    if not isinstance(warming_payload, dict) or not isinstance(warming_payload.get("stages"), dict):
+        return
+    target_cfg.setdefault("warming", {})
+    raw_stages = warming_payload["stages"]
+    merged_base = (
+        base_stages
+        if isinstance(base_stages, dict)
+        else (target_cfg["warming"].get("stages") if isinstance(target_cfg["warming"].get("stages"), dict) else None)
+    )
+    normalized = normalize_stages_payload(raw_stages, base_stages=merged_base)
+    # Only persist stage IDs that were present in raw_stages or already in target_cfg
+    existing_stages = target_cfg["warming"].get("stages") if isinstance(target_cfg["warming"].get("stages"), dict) else {}
+    out_stages: Dict[str, Any] = dict(existing_stages)
+    for sid, st_val in normalized.items():
+        if sid in raw_stages or sid in existing_stages:
+            out_stages[sid] = st_val
+    target_cfg["warming"]["stages"] = out_stages
 
 
 def _scope_limit(scope: str) -> Optional[int]:
@@ -131,7 +158,7 @@ def create_app(
 
     if runner is None:
         runner = SessionRunner(
-            config=config,
+            config=copy.deepcopy(config),
             device_manager=device_manager,
             on_status_update=on_runner_update,
             db=db,
@@ -926,6 +953,11 @@ def create_app(
             ):
                 new_overrides.setdefault("scheduler", {})
                 new_overrides["scheduler"]["windows"] = dict(body_update["scheduler"]["windows"])
+            _replace_warming_stage_subdicts(
+                new_overrides,
+                body_update,
+                base_stages=(app.state.config.get("warming") or {}).get("stages"),
+            )
 
         updated = db.update_account(account_id, config_overrides=new_overrides)
         eff = fleet_manager.get_effective_config(account_id)
@@ -939,6 +971,35 @@ def create_app(
             "account": updated,
             "config": eff,
             "overrides": new_overrides,
+            "seed_profile": linked_profile,
+            "seed_source": seed_source,
+            "warming_stage": _resolve_account_stage(account_id),
+        }
+
+    @app.post("/api/accounts/{account_id}/warming-stages/reset")
+    def reset_account_warming_stages(account_id: str):
+        acct = db.get_account(account_id)
+        if not acct:
+            raise HTTPException(status_code=404, detail="Account not found")
+        overrides = dict(acct.get("config_overrides") or {})
+        if isinstance(overrides.get("warming"), dict):
+            warming_copy = dict(overrides["warming"])
+            warming_copy.pop("stages", None)
+            if warming_copy:
+                overrides["warming"] = warming_copy
+            else:
+                overrides.pop("warming", None)
+        updated = db.update_account(account_id, config_overrides=overrides)
+        eff = fleet_manager.get_effective_config(account_id)
+        worker = fleet_manager.ensure_worker(acct["device_id"])
+        if worker.runner.account_id == account_id:
+            worker.runner.update_config(eff)
+        linked_profile, seed_source = _resolve_account_seed_context(updated)
+        return {
+            "status": "ok",
+            "account": updated,
+            "config": eff,
+            "overrides": overrides,
             "seed_profile": linked_profile,
             "seed_source": seed_source,
             "warming_stage": _resolve_account_stage(account_id),
@@ -1163,6 +1224,7 @@ def create_app(
         ):
             app.state.config.setdefault("scheduler", {})
             app.state.config["scheduler"]["windows"] = dict(payload["scheduler"]["windows"])
+        _replace_warming_stage_subdicts(app.state.config, payload)
         if fleet_manager.base_config is not app.state.config:
             deep_update(fleet_manager.base_config, payload)
             if (
@@ -1172,6 +1234,7 @@ def create_app(
             ):
                 fleet_manager.base_config.setdefault("scheduler", {})
                 fleet_manager.base_config["scheduler"]["windows"] = dict(payload["scheduler"]["windows"])
+            _replace_warming_stage_subdicts(fleet_manager.base_config, payload)
         runner.update_config(app.state.config)
         scheduler.config = app.state.config.get("scheduler", {})
         scheduler.enabled = scheduler.config.get("enabled", False)
@@ -1189,6 +1252,56 @@ def create_app(
             raise HTTPException(status_code=500, detail=f"Failed to save config: {e}")
 
         return {"status": "ok", "config": app.state.config}
+
+    @app.post("/api/config/warming-stages")
+    def update_workspace_warming_stages(payload: Dict[str, Any] = Body(default_factory=dict)):
+        raw_stages = payload.get("stages")
+        if not isinstance(raw_stages, dict):
+            raise HTTPException(status_code=400, detail="Missing 'stages' dictionary")
+        apply_to_all = bool(payload.get("apply_to_all_accounts", False))
+
+        normalized = normalize_stages_payload(
+            raw_stages,
+            base_stages=(app.state.config.get("warming") or {}).get("stages"),
+        )
+        app.state.config.setdefault("warming", {})
+        app.state.config["warming"]["stages"] = normalized
+        if fleet_manager.base_config is not app.state.config:
+            fleet_manager.base_config.setdefault("warming", {})
+            fleet_manager.base_config["warming"]["stages"] = normalized
+
+        accounts_updated = 0
+        if apply_to_all:
+            for dev in db.get_devices():
+                for acct in db.get_accounts(dev["device_id"]):
+                    ov = dict(acct.get("config_overrides") or {})
+                    if isinstance(ov.get("warming"), dict) and "stages" in ov["warming"]:
+                        w_copy = dict(ov["warming"])
+                        w_copy.pop("stages", None)
+                        if w_copy:
+                            ov["warming"] = w_copy
+                        else:
+                            ov.pop("warming", None)
+                        db.update_account(acct["account_id"], config_overrides=ov)
+                        accounts_updated += 1
+
+        runner.update_config(app.state.config)
+        for w in fleet_manager.workers.values():
+            eff = fleet_manager.get_effective_config(w.runner.account_id or None)
+            w.runner.update_config(eff)
+
+        try:
+            _persist_yaml_config(app.state.config_path, app.state.config)
+            logger.info(f"Persisted workspace warming stages to {app.state.config_path}")
+        except Exception as e:
+            logger.error(f"Failed to persist workspace warming stages ({app.state.config_path}): {e}")
+            raise HTTPException(status_code=500, detail=f"Failed to save warming stages: {e}")
+
+        return {
+            "status": "ok",
+            "stages": normalized,
+            "accounts_updated": accounts_updated,
+        }
 
     # Legacy + optional ?device_id= action routes
     @app.post("/api/actions/capture-screen")

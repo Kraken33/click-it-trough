@@ -31,7 +31,9 @@ class TestWarmingStrategyResolver(unittest.TestCase):
 
         s6 = WarmingStrategyResolver.resolve(cfg, 6)
         self.assertEqual(s6.stage_id, "stage_2_blend")
-        self.assertAlmostEqual(s6.search_time_ratio, 0.55)
+        self.assertAlmostEqual(s6.search_time_ratio, 0.35)
+        self.assertEqual(s6.follow["follows_per_session_min"], 0)
+        self.assertEqual(s6.follow["follows_per_session_max"], 1)
         self.assertEqual(s6.next_stage_id, "stage_3_maintain")
         self.assertEqual(s6.sessions_until_next_stage, 10)
 
@@ -41,7 +43,13 @@ class TestWarmingStrategyResolver(unittest.TestCase):
 
         s16 = WarmingStrategyResolver.resolve(cfg, 16)
         self.assertEqual(s16.stage_id, "stage_3_maintain")
-        self.assertAlmostEqual(s16.search_time_ratio, 0.30)
+        self.assertAlmostEqual(s16.search_time_ratio, 0.15)
+        self.assertEqual(s16.search_blocks_min, 0)
+        self.assertEqual(s16.search_blocks_max, 1)
+        self.assertEqual(s16.follow["follows_per_session_min"], 0)
+        self.assertEqual(s16.follow["follows_per_session_max"], 1)
+        self.assertAlmostEqual(s16.follow["follow_probability_min"], 0.05)
+        self.assertAlmostEqual(s16.follow["follow_probability_max"], 0.15)
         self.assertIsNone(s16.next_stage_id)
         self.assertEqual(s16.sessions_until_next_stage, 0)
 
@@ -50,13 +58,102 @@ class TestWarmingStrategyResolver(unittest.TestCase):
         stage = WarmingStrategyResolver.resolve(cfg, 0)
         self.assertEqual(stage.stage_id, "stage_3_maintain")
         self.assertTrue(stage.is_override)
-        self.assertEqual(stage.to_dict()["search_ratio_percent"], 30)
-        self.assertEqual(stage.to_dict()["fyp_ratio_percent"], 70)
+        self.assertEqual(stage.to_dict()["search_ratio_percent"], 15)
+        self.assertEqual(stage.to_dict()["fyp_ratio_percent"], 85)
+        self.assertEqual(len(stage.to_dict()["all_stages"]), 3)
 
         plan = WarmingStrategyResolver.compute_session_plan(stage, 20, cfg)
-        self.assertEqual(plan["target_search_seconds"], 360)  # 20m * 60s * 0.30
-        self.assertGreaterEqual(plan["target_search_blocks"], 1)
-        self.assertLessEqual(plan["target_search_blocks"], 2)
+        self.assertEqual(plan["target_search_seconds"], 180)  # 20m * 60s * 0.15
+        self.assertGreaterEqual(plan["target_search_blocks"], 0)
+        self.assertLessEqual(plan["target_search_blocks"], 1)
+
+    def test_stage_overrides_for_follow_probabilities_dwell_and_zero_search(self):
+        cfg = {
+            "follow": {"enabled": True, "follows_per_session_min": 1, "follows_per_session_max": 3},
+            "probabilities": {"like_niche_min": 0.40, "like_niche_max": 0.50, "like_base_min": 0.05},
+            "dwell_time": {"min_seconds": 3.0, "max_seconds": 9.0},
+            "warming": {
+                "mode": "search_first",
+                "stage_override": "stage_2_blend",
+                "stages": {
+                    "stage_2_blend": {
+                        "search_time_ratio": 0.0,
+                        "search_blocks_min": 0,
+                        "search_blocks_max": 0,
+                        "follow": {
+                            "enabled": False,
+                            "follows_per_session_min": 0,
+                            "follows_per_session_max": 0,
+                            "follow_probability_min": 0.0,
+                            "follow_probability_max": 0.0,
+                        },
+                        "probabilities": {"like_niche_min": 0.20, "like_niche_max": 0.25},
+                        "dwell_time": {"min_seconds": 6.0, "max_seconds": 14.0},
+                    }
+                },
+            },
+        }
+        stage = WarmingStrategyResolver.resolve(cfg, 0)
+        sections = WarmingStrategyResolver.get_effective_runtime_sections(cfg, stage)
+        self.assertFalse(sections["follow"]["enabled"])
+        self.assertEqual(sections["follow"]["follows_per_session_max"], 0)
+        self.assertAlmostEqual(sections["probabilities"]["like_niche_min"], 0.20)
+        self.assertAlmostEqual(sections["probabilities"]["like_base_min"], 0.05)  # inherited
+        self.assertAlmostEqual(sections["dwell_time"]["min_seconds"], 6.0)
+        self.assertAlmostEqual(sections["dwell_time"]["max_seconds"], 14.0)
+
+        plan = WarmingStrategyResolver.compute_session_plan(stage, 15, cfg)
+        self.assertEqual(plan["target_search_seconds"], 0)
+        self.assertEqual(plan["target_search_blocks"], 0)
+        self.assertFalse(plan["follow_enabled"])
+
+    def test_session_runner_applies_stage_follow_target_and_dwell_overrides(self):
+        cfg = {
+            "device": {"bundle_id": "com.zhiliaoapp.musically", "screen_width": 393, "screen_height": 852},
+            "follow": {"enabled": True, "follows_per_session_min": 1, "follows_per_session_max": 1},
+            "dwell_time": {"min_seconds": 2.0, "max_seconds": 3.0},
+            "warming": {
+                "mode": "search_first",
+                "stage_override": "stage_1_seed",
+                "stages": {
+                    "stage_1_seed": {
+                        "follow": {
+                            "enabled": True,
+                            "follows_per_session_min": 4,
+                            "follows_per_session_max": 4,
+                            "follow_probability_min": 0.8,
+                            "follow_probability_max": 0.9,
+                        },
+                        "dwell_time": {"min_seconds": 11.0, "max_seconds": 12.0},
+                    },
+                    "stage_3_maintain": {
+                        "follow": {
+                            "enabled": False,
+                            "follows_per_session_min": 0,
+                            "follows_per_session_max": 1,
+                        },
+                    },
+                },
+            },
+        }
+        runner = SessionRunner(config=cfg, device_manager=MagicMock(), db=False)
+        with patch("threading.Thread"):
+            runner.start()
+            self.assertEqual(runner.stats.warming_stage, "stage_1_seed")
+            self.assertEqual(runner.stats.session_follow_target, 4)
+            sampled = runner._sample_dwell_time(is_niche_match=False, is_ad=False)
+            self.assertGreaterEqual(sampled, 11.0)
+            self.assertLessEqual(sampled, 12.0)
+            runner.stop()
+
+        # Switch override to Stage 3 with follow disabled -> follow_target must be 0
+        cfg["warming"]["stage_override"] = "stage_3_maintain"
+        runner2 = SessionRunner(config=cfg, device_manager=MagicMock(), db=False)
+        with patch("threading.Thread"):
+            runner2.start()
+            self.assertEqual(runner2.stats.warming_stage, "stage_3_maintain")
+            self.assertEqual(runner2.stats.session_follow_target, 0)
+            runner2.stop()
 
 
 class TestSearchFirstDatabaseAndAnalytics(unittest.TestCase):
@@ -333,7 +430,8 @@ class TestSearchFirstWebAPI(unittest.TestCase):
             "safety": {"max_daily_videos": 150, "max_daily_likes": 35, "screenshot_dir": "logs/captchas"},
             "scheduler": {"enabled": False},
         }
-        self.app = create_app(config=self.cfg, device_manager=MagicMock(), db=self.db)
+        self.cfg_path = os.path.join(self.temp_dir, "test_config.yaml")
+        self.app = create_app(config_path=self.cfg_path, config=self.cfg, device_manager=MagicMock(), db=self.db)
         self.client = TestClient(self.app)
 
     def tearDown(self):
@@ -351,6 +449,87 @@ class TestSearchFirstWebAPI(unittest.TestCase):
         self.assertIn("warming_stage", ana_res)
         self.assertEqual(ana_res["warming_stage"]["stage_id"], "stage_1_seed")
         self.assertIn("top_seed_terms", ana_res)
+
+    def test_per_account_stage_update_clear_overrides_and_workspace_defaults(self):
+        # 1. Save custom Stage 1 follow + probabilities override on default account
+        r1 = self.client.post(
+            "/api/accounts/default/config",
+            json={
+                "warming": {
+                    "stages": {
+                        "stage_1_seed": {
+                            "search_time_ratio": 0.70,
+                            "follow": {
+                                "enabled": True,
+                                "follows_per_session_min": 3,
+                                "follows_per_session_max": 5,
+                                "follow_probability_min": 0.65,
+                                "follow_probability_max": 0.85,
+                            },
+                            "probabilities": {"like_niche_min": 0.50, "like_niche_max": 0.65},
+                            "dwell_time": {"min_seconds": 5.0, "max_seconds": 12.0},
+                        }
+                    }
+                }
+            },
+        )
+        self.assertEqual(r1.status_code, 200)
+        body1 = r1.json()
+        self.assertEqual(body1["warming_stage"]["search_ratio_percent"], 70)
+        self.assertEqual(body1["warming_stage"]["follow"]["follows_per_session_min"], 3)
+        self.assertAlmostEqual(body1["warming_stage"]["probabilities_overrides"]["like_niche_min"], 0.50)
+
+        # 2. Clear probabilities & dwell_time back to {} — stale keys must NOT survive deep_merge
+        r2 = self.client.post(
+            "/api/accounts/default/config",
+            json={
+                "warming": {
+                    "stages": {
+                        "stage_1_seed": {
+                            "search_time_ratio": 0.70,
+                            "probabilities": {},
+                            "dwell_time": {},
+                        }
+                    }
+                }
+            },
+        )
+        self.assertEqual(r2.status_code, 200)
+        body2 = r2.json()
+        self.assertEqual(body2["warming_stage"]["probabilities_overrides"], {})
+        self.assertEqual(body2["warming_stage"]["dwell_time_overrides"], {})
+
+        # 3. Save workspace defaults with apply_to_all_accounts=True -> persists YAML & resets account overrides
+        r3 = self.client.post(
+            "/api/config/warming-stages",
+            json={
+                "stages": {
+                    "stage_1_seed": {"search_time_ratio": 0.85, "follow": {"follows_per_session_min": 3, "follows_per_session_max": 6}},
+                    "stage_2_blend": {"search_time_ratio": 0.25, "follow": {"follows_per_session_min": 0, "follows_per_session_max": 1}},
+                    "stage_3_maintain": {"search_time_ratio": 0.10, "search_blocks_min": 0, "search_blocks_max": 1, "follow": {"enabled": False}},
+                },
+                "apply_to_all_accounts": True,
+            },
+        )
+        self.assertEqual(r3.status_code, 200)
+        self.assertTrue(os.path.exists(self.cfg_path))
+        self.assertEqual(r3.json()["accounts_updated"], 1)
+
+        # Default account should now inherit the workspace 85% Stage 1 ratio
+        cfg_res = self.client.get("/api/accounts/default/config").json()
+        self.assertEqual(cfg_res["warming_stage"]["search_ratio_percent"], 85)
+        self.assertEqual(cfg_res["warming_stage"]["follow"]["follows_per_session_max"], 6)
+
+        # 4. Customize account again, then call reset endpoint -> back to workspace 85%
+        self.client.post(
+            "/api/accounts/default/config",
+            json={"warming": {"stages": {"stage_1_seed": {"search_time_ratio": 0.60}}}},
+        )
+        self.assertEqual(self.client.get("/api/accounts/default/config").json()["warming_stage"]["search_ratio_percent"], 60)
+
+        r4 = self.client.post("/api/accounts/default/warming-stages/reset")
+        self.assertEqual(r4.status_code, 200)
+        self.assertEqual(r4.json()["warming_stage"]["search_ratio_percent"], 85)
 
 
 class _RegressionFakeOCR:

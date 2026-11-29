@@ -8,6 +8,8 @@ export interface PlatformMeta {
   itemLabel: string;
   itemSingular: string;
   bookmarkLabel: string;
+  followLabel: string;
+  followPluralLabel: string;
   supportsFavorites: boolean;
   supportsProfileVideoWatch: boolean;
   defaultMaxVideos: number;
@@ -39,6 +41,8 @@ export const PLATFORM_META: Record<Platform, PlatformMeta> = {
     itemLabel: 'Videos',
     itemSingular: 'video',
     bookmarkLabel: 'Bookmarked',
+    followLabel: 'Follow',
+    followPluralLabel: 'Follows',
     supportsFavorites: true,
     supportsProfileVideoWatch: true,
     defaultMaxVideos: 150,
@@ -58,6 +62,8 @@ export const PLATFORM_META: Record<Platform, PlatformMeta> = {
     itemLabel: 'Reels',
     itemSingular: 'reel',
     bookmarkLabel: 'Saved',
+    followLabel: 'Follow',
+    followPluralLabel: 'Follows',
     supportsFavorites: true,
     supportsProfileVideoWatch: true,
     defaultMaxVideos: 120,
@@ -77,6 +83,8 @@ export const PLATFORM_META: Record<Platform, PlatformMeta> = {
     itemLabel: 'Shorts',
     itemSingular: 'short',
     bookmarkLabel: 'Saved',
+    followLabel: 'Subscribe',
+    followPluralLabel: 'Subscribes',
     supportsFavorites: false,
     supportsProfileVideoWatch: false,
     defaultMaxVideos: 120,
@@ -96,6 +104,8 @@ export const PLATFORM_META: Record<Platform, PlatformMeta> = {
     itemLabel: 'Posts',
     itemSingular: 'post',
     bookmarkLabel: 'Saved',
+    followLabel: 'Follow',
+    followPluralLabel: 'Follows',
     supportsFavorites: false,
     supportsProfileVideoWatch: false,
     defaultMaxVideos: 120,

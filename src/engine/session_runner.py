@@ -19,7 +19,7 @@ from ..safety.failure_reporter import FailureReporter
 from ..vision.detector import ScreenDetector
 from ..vision.ocr import VisionOCR
 from .niche_trainer import NicheTrainer
-from .warming_strategy import WarmingStrategyResolver
+from .warming_strategy import WarmingStagePlan, WarmingStrategyResolver
 from ..storage.session_db import SessionDatabase
 
 logger = logging.getLogger(__name__)
@@ -172,6 +172,7 @@ class SessionRunner:
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._skip_flag = threading.Event()
+        self._active_stage: Optional[WarmingStagePlan] = None
         self._configure_visual_verification()
         self.stats = SessionStats(
             device_id=self.device_id,
@@ -345,6 +346,26 @@ class SessionRunner:
             if "dedupe_window_sec" in fr_cfg:
                 self.failure_reporter.dedupe_window_sec = float(fr_cfg["dedupe_window_sec"])
         self._configure_visual_verification()
+        if self._active_stage is not None:
+            warming_cfg = self.config.get("warming")
+            if isinstance(warming_cfg, dict) and warming_cfg.get("mode", "search_first") == "search_first":
+                self._active_stage = WarmingStrategyResolver.resolve(
+                    self.config, self._active_stage.completed_sessions
+                )
+            else:
+                self._active_stage = None
+
+    def _get_effective_runtime_sections(self) -> Dict[str, Dict[str, Any]]:
+        return WarmingStrategyResolver.get_effective_runtime_sections(self.config, self._active_stage)
+
+    def _get_effective_follow_cfg(self) -> Dict[str, Any]:
+        return self._get_effective_runtime_sections()["follow"]
+
+    def _get_effective_probabilities_cfg(self) -> Dict[str, Any]:
+        return self._get_effective_runtime_sections()["probabilities"]
+
+    def _get_effective_dwell_cfg(self) -> Dict[str, Any]:
+        return self._get_effective_runtime_sections()["dwell_time"]
 
     def get_stats(self) -> Dict[str, Any]:
         """Returns snapshot of current session metrics."""
@@ -433,20 +454,26 @@ class SessionRunner:
         self._pause_event.clear()
         self._skip_flag.clear()
 
-        follow_cfg = self.config.get("follow", {})
-        f_min = int(follow_cfg.get("follows_per_session_min", 1))
-        f_max = int(follow_cfg.get("follows_per_session_max", 3))
-        follow_target = random.randint(min(f_min, f_max), max(f_min, f_max))
-
         warming_stage_id = ""
-        if "warming" in self.config:
+        self._active_stage = None
+        warming_cfg = self.config.get("warming")
+        if isinstance(warming_cfg, dict) and warming_cfg.get("mode", "search_first") == "search_first":
             completed_cnt = 0
             if self.db and hasattr(self.db, "get_completed_session_count"):
                 try:
                     completed_cnt = self.db.get_completed_session_count(account_id=self.account_id)
                 except Exception:
                     completed_cnt = 0
-            warming_stage_id = WarmingStrategyResolver.resolve(self.config, completed_cnt).stage_id
+            self._active_stage = WarmingStrategyResolver.resolve(self.config, completed_cnt)
+            warming_stage_id = self._active_stage.stage_id
+
+        follow_cfg = self._get_effective_follow_cfg()
+        if not follow_cfg.get("enabled", True):
+            follow_target = 0
+        else:
+            f_min = int(follow_cfg.get("follows_per_session_min", 1))
+            f_max = int(follow_cfg.get("follows_per_session_max", 3))
+            follow_target = random.randint(min(f_min, f_max), max(f_min, f_max))
 
         self.stats = SessionStats(
             session_id=datetime.now().strftime("sess_%Y%m%d_%H%M%S_%f")[:24],
@@ -1400,7 +1427,7 @@ class SessionRunner:
         if driver_follow is not None:
             return bool(driver_follow)
 
-        follow_cfg = self.config.get("follow", {})
+        follow_cfg = self._get_effective_follow_cfg()
         label_kws = ", ".join(matched_kws) if matched_kws else "seed"
         self._broadcast_status(f"🎯 [{label_kws}]: Visiting author profile...")
         logger.info(f"Initiating profile visit & follow sequence for [{label_kws}] (return_to_fyp={return_to_fyp})")
@@ -1555,8 +1582,9 @@ class SessionRunner:
                 context={"matched_kws": matched_kws, "follow_coords": coords},
             )
 
-        pause_min = float(self.config.get("probabilities", {}).get("post_action_pause_min_sec", 0.6))
-        pause_max = float(self.config.get("probabilities", {}).get("post_action_pause_max_sec", 1.4))
+        probs = self._get_effective_probabilities_cfg()
+        pause_min = float(probs.get("post_action_pause_min_sec", 0.6))
+        pause_max = float(probs.get("post_action_pause_max_sec", 1.4))
         time.sleep(random.uniform(min(pause_min, pause_max), max(pause_min, pause_max)))
 
         # Step 6: Return reliably to FYP feed (or back to Search video stream)
@@ -1723,7 +1751,7 @@ class SessionRunner:
         streams and Zero-OCR / OCR FYP browsing. Enforces per-account daily safety caps
         and persists itemized video interactions to SQLite in real time.
         """
-        probs = self.config.get("probabilities", {})
+        probs = self._get_effective_probabilities_cfg()
         safety_cfg = self.config.get("safety", {})
         usage = prior_usage or {"videos_watched": 0, "likes_count": 0, "favorites_count": 0, "follows_count": 0}
         kws = list(matched_kws or [])
@@ -1975,7 +2003,7 @@ class SessionRunner:
                     logger.info("Comment drawer could not be verified open via OCR, continuing loop.")
 
             # Author profile visit & follow sequence
-            follow_cfg = self.config.get("follow", {})
+            follow_cfg = self._get_effective_follow_cfg()
             if allow_follow and follow_cfg.get("enabled", True) and not self._stop_event.is_set():
                 min_tags = int(follow_cfg.get("min_matched_tags", 2))
                 max_daily_follows = int(safety_cfg.get("max_daily_follows", 15))
@@ -2162,7 +2190,7 @@ class SessionRunner:
         return success
 
     def _sample_dwell_time(self, is_niche_match: bool, is_ad: bool) -> float:
-        dwell_cfg = self.config.get("dwell_time", {})
+        dwell_cfg = self._get_effective_dwell_cfg()
         if is_ad:
             ad_min = float(dwell_cfg.get("ad_skip_min_seconds", dwell_cfg.get("ad_skip_seconds", 0.8)))
             ad_max = float(dwell_cfg.get("ad_skip_max_seconds", dwell_cfg.get("ad_skip_seconds", 1.8)))
@@ -2240,7 +2268,7 @@ class SessionRunner:
             return False
 
         self.swipe_next_video_verified()
-        probs = self.config.get("probabilities", {})
+        probs = self._get_effective_probabilities_cfg()
         post_swipe_min = float(probs.get("post_swipe_pause_min_sec", 0.8))
         post_swipe_max = float(probs.get("post_swipe_pause_max_sec", 1.8))
         time.sleep(random.uniform(min(post_swipe_min, post_swipe_max), max(post_swipe_min, post_swipe_max)))
@@ -2350,6 +2378,7 @@ class SessionRunner:
                         completed_sessions = 0
 
                 stage = WarmingStrategyResolver.resolve(self.config, completed_sessions)
+                self._active_stage = stage
                 session_plan = WarmingStrategyResolver.compute_session_plan(stage, duration_minutes, self.config)
                 self.stats.warming_stage = stage.stage_id
 
@@ -2363,10 +2392,12 @@ class SessionRunner:
                 logger.info(
                     f"Search-First warming [{stage.label}] ({int(stage.search_time_ratio * 100)}% Search / "
                     f"{100 - int(stage.search_time_ratio * 100)}% FYP, fyp_ocr={fyp_ocr_enabled}). "
-                    f"Plan: {target_search_blocks} search block(s), warmup {next_search_target} FYP video(s)."
+                    f"Plan: {target_search_blocks} search block(s), warmup {next_search_target} FYP video(s), "
+                    f"follow target {self.stats.session_follow_target} (enabled={session_plan.get('follow_enabled', True)})."
                 )
             else:
                 stage = None
+                self._active_stage = None
                 session_plan = None
                 seed_search_enabled = bool(niche_cfg.get("seed_search_enabled", False))
                 target_search_blocks = 0
@@ -2416,7 +2447,11 @@ class SessionRunner:
                 ):
                     if warming_mode == "search_first" and stage is not None:
                         enough_session_time = (max_duration_sec is None) or ((max_duration_sec - elapsed) >= 35)
-                        under_search_budget = (max_duration_sec is None) or (searches_completed == 0) or (search_seconds_spent < target_search_seconds)
+                        under_search_budget = (
+                            (max_duration_sec is None and stage.search_time_ratio > 0)
+                            or (searches_completed == 0 and target_search_seconds > 0)
+                            or (search_seconds_spent < target_search_seconds)
+                        )
                         time_for_search = enough_session_time and under_search_budget
                     else:
                         time_for_search = True
@@ -2611,8 +2646,9 @@ class SessionRunner:
 
                     if not skip_swipe_after_recovery:
                         self.gesture.swipe_next_video()
-                        post_swipe_min = float(probs.get("post_swipe_pause_min_sec", 0.8))
-                        post_swipe_max = float(probs.get("post_swipe_pause_max_sec", 1.8))
+                        eff_probs = self._get_effective_probabilities_cfg()
+                        post_swipe_min = float(eff_probs.get("post_swipe_pause_min_sec", 0.8))
+                        post_swipe_max = float(eff_probs.get("post_swipe_pause_max_sec", 1.8))
                         time.sleep(random.uniform(min(post_swipe_min, post_swipe_max), max(post_swipe_min, post_swipe_max)))
         except Exception as loop_err:
             loop_exception = loop_err

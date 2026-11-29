@@ -11,12 +11,14 @@ import {
   Play,
   RefreshCw,
   Search,
+  Sliders,
   Sparkles,
   Square,
   Unlink,
   X,
 } from 'lucide-react';
 import { STARTER_NICHE_PACKS, type StarterNichePack } from '../../config/starterPacks';
+import { STAGE_ORDER, formatFollowSummary, resolveStagesMap } from '../../config/warmingStages';
 import type { AccountProfile, SeedProfile, SessionStats, WarmingStageInfo } from '../../types';
 import { parseBulkInput } from '../../utils/bulkInput';
 import type { PlatformMeta } from '../../utils/platform';
@@ -44,6 +46,7 @@ interface SeedingTabProps {
     error: string | null;
   };
   onUpdateConfigAndSave: (updated: any) => void;
+  onOpenStageConfig?: () => void;
   onAssignSeedProfile: (profileId: string, mode?: 'link' | 'detach_keep' | 'use_global' | 'custom') => void;
   onSaveSeedsAsProfile: (name: string) => Promise<void>;
   onOpenNicheLibrary: (profileId?: string) => void;
@@ -79,6 +82,7 @@ export function SeedingTab({
   activeSearchTerm,
   aiState,
   onUpdateConfigAndSave,
+  onOpenStageConfig,
   onAssignSeedProfile,
   onSaveSeedsAsProfile,
   onOpenNicheLibrary,
@@ -110,6 +114,12 @@ export function SeedingTab({
 
   const seedTerms: string[] = config.niche?.seed_terms || [];
   const targetKeywords: string[] = config.niche?.target_keywords || [];
+  const stagesMap = resolveStagesMap(config);
+  const activeStageKey =
+    warmingStage?.stage_id && STAGE_ORDER.includes(warmingStage.stage_id as any)
+      ? (warmingStage.stage_id as keyof typeof stagesMap)
+      : 'stage_1_seed';
+  const activeStageCfg = stagesMap[activeStageKey];
   const bulkSeedCount = parseBulkInput(newSeedTerm, false).length;
   const bulkKwCount = parseBulkInput(newKeyword, true).length;
 
@@ -139,10 +149,14 @@ export function SeedingTab({
           </div>
           <div className="text-right tabular-nums">
             <div className="text-xs font-semibold text-cyan-300">
-              {warmingStage?.search_ratio_percent ?? 80}% Search / {warmingStage?.fyp_ratio_percent ?? 20}% {platformMeta.feedLabel}
+              {warmingStage?.search_ratio_percent ?? Math.round(activeStageCfg.search_time_ratio * 100)}% Search /{' '}
+              {warmingStage?.fyp_ratio_percent ?? 100 - Math.round(activeStageCfg.search_time_ratio * 100)}% {platformMeta.feedLabel}
             </div>
             <div className="text-[11px] text-slate-400 mt-0.5">
-              {warmingStage?.completed_sessions ?? 0} completed session(s)
+              {warmingStage?.completed_sessions ?? 0} completed session(s) ·{' '}
+              <span className="text-emerald-300/90">
+                {formatFollowSummary(activeStageCfg, platformMeta.followPluralLabel.toLowerCase())}
+              </span>
             </div>
           </div>
         </div>
@@ -150,20 +164,37 @@ export function SeedingTab({
         <div className="w-full h-2 bg-white/[0.06] rounded-full overflow-hidden flex">
           <div
             className="h-full bg-gradient-to-r from-cyan-500 to-indigo-500 transition-all"
-            style={{ width: `${warmingStage?.search_ratio_percent ?? 80}%` }}
+            style={{
+              width: `${warmingStage?.search_ratio_percent ?? Math.round(activeStageCfg.search_time_ratio * 100)}%`,
+            }}
           />
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8">
-          <span className="text-xs text-slate-400">
-            Stage Progression {account ? `(@${account.handle})` : ''}
-          </span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs text-slate-400">
+              Stage Progression {account ? `(@${account.handle})` : ''}
+            </span>
+            {onOpenStageConfig && (
+              <button
+                type="button"
+                onClick={onOpenStageConfig}
+                className="px-2 py-0.5 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/20 text-cyan-200 border border-cyan-500/30 text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer"
+              >
+                <Sliders className="w-3 h-3" /> Configure Stages
+              </button>
+            )}
+          </div>
           <div className="flex flex-wrap gap-1.5">
             {[
               { id: 'auto', label: 'Auto' },
-              { id: 'stage_1_seed', label: 'Stage 1 (80/20)' },
-              { id: 'stage_2_blend', label: 'Stage 2 (55/45)' },
-              { id: 'stage_3_maintain', label: 'Stage 3 (30/70)' },
+              ...STAGE_ORDER.map((sid, idx) => {
+                const sp = Math.round(stagesMap[sid].search_time_ratio * 100);
+                return {
+                  id: sid,
+                  label: `Stage ${idx + 1} (${sp}/${100 - sp})`,
+                };
+              }),
             ].map((opt) => {
               const active = (config.warming?.stage_override || 'auto') === opt.id;
               return (
