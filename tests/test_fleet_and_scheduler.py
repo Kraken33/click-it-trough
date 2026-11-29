@@ -178,6 +178,38 @@ class TestFleetAndScheduler(unittest.TestCase):
         self.assertEqual(self.db.get_device("UDID-IG")["active_account_id"], ig_acct["account_id"])
         self.assertEqual(worker.runner.platform, "instagram")
 
+    def test_extract_wda_server_url_from_large_log(self):
+        from src.bridge.device_discovery import extract_wda_server_url_from_log
+
+        log_path = os.path.join(self.temp_dir, "wda_large.log")
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write("2026-11-28 19:43:05 WebDriverAgentRunner ServerURLHere->http://192.168.2.229:8100<-ServerURLHere\n")
+            # Write > 64KB of trailing noise after ServerURLHere
+            f.write(("connection cancelled noise line\n") * 3000)
+
+        self.assertEqual(extract_wda_server_url_from_log(log_path), "http://192.168.2.229:8100")
+
+    def test_start_account_session_recovers_wifi_lan_url_from_dead_tunnel(self):
+        self.db.upsert_device(
+            "UDID-WIFI-RECOVER",
+            "Wi-Fi iPhone",
+            wda_url="http://[fd79:9099:9c7d::1]:8100",
+            tunnel_ip="fd79:9099:9c7d::1",
+            local_port=8100,
+        )
+        acct = self.db.create_account("UDID-WIFI-RECOVER", handle="main", platform="youtube")
+        fm = FleetManager(self.base_config, "config/default_config.yaml", self.db)
+        worker = fm.get_worker("UDID-WIFI-RECOVER")
+        worker.device_manager.client.is_alive = MagicMock(return_value=False)
+        worker.device_manager.discover_tunnel_url = MagicMock(return_value="http://192.168.2.229:8100")
+        worker.runner.start = MagicMock(return_value=True)
+
+        ok, msg = fm.start_account_session("UDID-WIFI-RECOVER", acct["account_id"], duration_minutes=10)
+        self.assertTrue(ok, msg)
+        self.assertEqual(worker.device_manager.wda_url, "http://192.168.2.229:8100")
+        self.assertEqual(worker.runner.wda.base_url, "http://192.168.2.229:8100")
+        self.assertEqual(self.db.get_device("UDID-WIFI-RECOVER")["wda_url"], "http://192.168.2.229:8100")
+
 
 if __name__ == "__main__":
     unittest.main()

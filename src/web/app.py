@@ -67,7 +67,7 @@ def create_app(
         with open(abs_config_path, "r", encoding="utf-8") as f:
             config = yaml.safe_load(f)
 
-    app = FastAPI(title="Social iOS Automation Suite", version="1.0.0")
+    app = FastAPI(title="FeedTune", version="2.0.0")
 
     app.add_middleware(
         CORSMiddleware,

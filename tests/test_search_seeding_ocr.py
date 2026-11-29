@@ -4,7 +4,11 @@ from PIL import Image
 
 from src.bridge.device_manager import DeviceManager
 from src.bridge.wda_client import WDAClient
-from src.engine.niche_trainer import NicheTrainer, _matches_query_in_text
+from src.engine.niche_trainer import (
+    NicheTrainer,
+    _is_search_bar_polluted,
+    _matches_query_in_text,
+)
 from src.engine.session_runner import SessionRunner, SessionState
 from src.vision.detector import ScreenDetector
 from src.vision.ocr import VisionOCR
@@ -515,6 +519,144 @@ class TestSearchSeedingOCR(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(handler.call_count, 2)
         self.assertEqual(detector.is_search_video_open.call_count, 2)
+
+    def test_is_search_bar_polluted_detects_prefilled_foreign_prefix(self):
+        """Pre-filled TikTok suggestion prepended before seed term must be flagged as polluted."""
+        self.assertTrue(_is_search_bar_polluted("внж европы 2026", "Antropic Rekord-IPO внж европы 2026"))
+        self.assertTrue(_is_search_bar_polluted("внж европы 2026", "Antropic Rekord-IPOвнж европы 2026"))
+        self.assertTrue(_is_search_bar_polluted("AI tools", "Anthropic AI tools"))
+
+        # Clean queries, minor OCR typos, and single-char chrome icons must pass
+        self.assertFalse(_is_search_bar_polluted("внж европы 2026", "внж европы 2026"))
+        self.assertFalse(_is_search_bar_polluted("внж европы 2026", "Q внж европы 2026 x"))
+        self.assertFalse(_is_search_bar_polluted("AI workflow automation", "AI workflow automatlon"))
+
+    def test_step2_rejects_polluted_search_bar_clears_and_retries(self):
+        """
+        If TikTok's search bar contains pre-filled foreign text concatenated with the seed term
+        (e.g. 'Antropic Rekord-IPO внж европы 2026'), Step 2 must reject it, clear aggressively,
+        and only proceed to submit once the search bar cleanly contains the intended seed term.
+        """
+        detector = MagicMock()
+        detector.is_homescreen_open.return_value = (False, [])
+        detector.is_tiktok_open.return_value = (True, ["for you"])
+        detector.is_feed_navigation_visible.return_value = True
+        detector.detect_screen_state.side_effect = [
+            ("feed", ["for you"]),  # Step 0
+            ("feed", ["for you"]),  # Step 6
+        ]
+        detector.find_button_coordinate.side_effect = [
+            (0.92, 0.08),  # Step 1 search icon
+            None,          # Step 2 attempt 1 input box fallback
+            None,          # Step 2 attempt 2 input box fallback
+            (0.90, 0.08),  # Step 3 submit button
+        ]
+        detector.is_search_page_open.return_value = (True, ["recent_searches"])
+        detector.is_search_results_open.side_effect = [
+            (True, ["top", "videos"]),  # Step 3
+            (False, []),                # Step 4
+        ]
+        detector.is_search_video_open.return_value = (True, ["search_video_active"])
+        detector.is_profile_page_open.return_value = (False, [])
+        detector.detect_popup.return_value = None
+        detector.did_video_change.return_value = (10.0, True)
+
+        # Observations sequence:
+        # 1. Pre-type check on attempt 1: pre-filled trending text
+        # 2. Post-type check on attempt 1: polluted combined query
+        # 3. Pre-type check on attempt 2: cleared
+        # 4. Post-type check on attempt 2: clean seed term only
+        detector.ocr.extract_observations.side_effect = [
+            [("Antropic Rekord-IPO", 0.42, 0.078, 0.40, 0.03), ("Suchen", 0.89, 0.078, 0.12, 0.03)],
+            [("Antropic Rekord-IPO внж европы 2026", 0.44, 0.078, 0.55, 0.03), ("Suchen", 0.89, 0.078, 0.12, 0.03)],
+            [("Suchen", 0.89, 0.078, 0.12, 0.03)],
+            [("внж европы 2026", 0.38, 0.078, 0.35, 0.03), ("Suchen", 0.89, 0.078, 0.12, 0.03)],
+        ]
+
+        self.mock_client.clear_active_input.return_value = True
+        progress_msgs = []
+        with patch("time.sleep", return_value=None):
+            ok = self.trainer.perform_search_seeding(
+                client=self.mock_client,
+                gesture=self.mock_gesture,
+                term="внж европы 2026",
+                videos_to_watch=1,
+                dwell_min_sec=0.0,
+                dwell_max_sec=0.0,
+                device_manager=self.mock_dm,
+                detector=detector,
+                on_progress=lambda m: progress_msgs.append(m),
+            )
+
+        self.assertTrue(ok)
+        self.assertTrue(any("polluted" in m.lower() for m in progress_msgs))
+        # Must have cleared before typing and aggressively cleared after pollution
+        self.assertGreaterEqual(self.mock_client.clear_active_input.call_count, 2)
+        sent_queries = [c.args[0] for c in self.mock_client.send_keys.call_args_list]
+        self.assertEqual(sent_queries.count("внж европы 2026"), 2)
+        self.assertTrue(any("\b" in s for s in sent_queries))
+
+    def test_step2_ignores_out_of_bounds_search_submit_button_when_focusing_input(self):
+        """
+        If find_button_coordinate returns a coordinate near the right-hand Search submit button
+        (x > 0.68), Step 2 must ignore it and tap inside the search pill (0.40 * w) instead.
+        """
+        detector = MagicMock()
+        detector.is_homescreen_open.return_value = (False, [])
+        detector.is_tiktok_open.return_value = (True, ["for you"])
+        detector.is_feed_navigation_visible.return_value = True
+        detector.detect_screen_state.return_value = ("feed", ["for you"])
+        detector.find_button_coordinate.side_effect = [
+            (0.92, 0.08),  # Step 1 search icon
+            (0.85, 0.08),  # Step 2 bogus right-hand submit button coord -> must be ignored!
+            (0.90, 0.08),  # Step 3 submit button
+        ]
+        detector.is_search_page_open.return_value = (True, ["recent_searches"])
+        detector.is_search_results_open.side_effect = [(True, ["top", "videos"]), (False, [])]
+        detector.is_search_video_open.return_value = (True, ["search_video_active"])
+        detector.is_profile_page_open.return_value = (False, [])
+        detector.detect_popup.return_value = None
+        detector.did_video_change.return_value = (10.0, True)
+        detector.ocr.extract_observations.side_effect = [
+            [],
+            [("внж европы 2026", 0.38, 0.078, 0.35, 0.03)],
+        ]
+        self.mock_client.clear_active_input.return_value = True
+
+        with patch("time.sleep", return_value=None):
+            ok = self.trainer.perform_search_seeding(
+                client=self.mock_client,
+                gesture=self.mock_gesture,
+                term="внж европы 2026",
+                videos_to_watch=1,
+                dwell_min_sec=0.0,
+                dwell_max_sec=0.0,
+                device_manager=self.mock_dm,
+                detector=detector,
+            )
+
+        self.assertTrue(ok)
+        # First tap is Step 1 search icon (0.92 * 393), second tap MUST be fallback 0.40 * 393 (not 0.85 * 393)
+        tap_xs = [c.args[0] for c in self.mock_client.tap.call_args_list]
+        self.assertAlmostEqual(tap_xs[1], 393 * 0.40, places=1)
+
+    def test_wda_client_clear_active_input(self):
+        """WDAClient.clear_active_input calls GET /element/active then POST /element/{id}/clear."""
+        client = WDAClient(base_url="http://localhost:8100")
+        client.session_id = "sess-1"
+        client.http = MagicMock()
+
+        active_resp = MagicMock(status_code=200, text='{"value": {"ELEMENT": "elem-123"}}')
+        active_resp.json.return_value = {"value": {"ELEMENT": "elem-123"}}
+        clear_resp = MagicMock(status_code=200, text='{"value": null}')
+        client.http.get.return_value = active_resp
+        client.http.post.return_value = clear_resp
+
+        self.assertTrue(client.clear_active_input())
+        get_urls = [c.args[0] for c in client.http.get.call_args_list]
+        self.assertTrue(any("/session/sess-1/element/active" in u for u in get_urls))
+        client.http.post.assert_called_once()
+        self.assertIn("/session/sess-1/element/elem-123/clear", client.http.post.call_args.args[0])
 
 
 if __name__ == "__main__":

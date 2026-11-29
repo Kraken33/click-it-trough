@@ -6,7 +6,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from PIL import Image
 
@@ -209,7 +209,7 @@ class SessionRunner:
         self._configure_visual_verification()
 
     def _configure_visual_verification(self) -> None:
-        """Applies visual_verification config to platform detectors within configured platform_scope."""
+        """Applies visual_verification config (with device geometry profile) to platform detectors."""
         vv_cfg = self.config.get("visual_verification")
         if not isinstance(vv_cfg, dict):
             return
@@ -217,11 +217,98 @@ class SessionRunner:
             normalize_platform(p)
             for p in (vv_cfg.get("platform_scope") or ["instagram", "tiktok", "youtube", "threads"])
         ]
+        dev_cfg = self.config.get("device") or {}
+        eff_w = getattr(getattr(self, "gesture", None), "screen_width", None) or dev_cfg.get("screen_width")
+        eff_h = getattr(getattr(self, "gesture", None), "screen_height", None) or dev_cfg.get("screen_height")
+        enriched_cfg = dict(vv_cfg)
+        if eff_w:
+            enriched_cfg["screen_width"] = int(eff_w)
+        if eff_h:
+            enriched_cfg["screen_height"] = int(eff_h)
+        if dev_cfg.get("model"):
+            enriched_cfg["device_model"] = str(dev_cfg.get("model"))
+        if getattr(self, "device_id", None):
+            enriched_cfg["device_id"] = str(self.device_id)
         if hasattr(self.detector, "configure_visual_verification"):
             if self.platform in scope:
-                self.detector.configure_visual_verification(vv_cfg)
+                self.detector.configure_visual_verification(enriched_cfg)
             else:
                 self.detector.configure_visual_verification({"enabled": False, "mode": "ocr_only"})
+
+    def verify_page_state_fast(
+        self,
+        expected_states: Sequence[str],
+        action_name: str,
+        screen_image: Optional[Any] = None,
+        min_confidence: Optional[float] = None,
+    ) -> Tuple[bool, Optional[Any]]:
+        """
+        Zero-OCR (~10ms) pixel/color page-state confirmation using device-profiled VisualVerifier.
+        Returns (True, fast_res) when visual verification is disabled, inconclusive, or matches
+        expected_states; returns (False, fast_res) when a confident unexpected page/overlay is seen.
+        """
+        if not self._is_visual_check_enabled("verify_every_action") and not self._is_visual_check_enabled("verify_every_video"):
+            return True, None
+        if not hasattr(self.detector, "detect_screen_state_fast"):
+            return True, None
+        img = screen_image
+        if img is None:
+            try:
+                img = self.device_manager.get_screen()
+            except Exception:
+                return True, None
+        if img is None:
+            return True, None
+
+        fast_res = self.detector.detect_screen_state_fast(img)
+        if fast_res is None:
+            return True, None
+
+        threshold = float(
+            min_confidence
+            if min_confidence is not None
+            else (self.config.get("visual_verification") or {}).get("confidence_threshold", 0.70)
+        )
+        exp_set = set(expected_states)
+        st = str(getattr(fast_res, "state", "unknown") or "unknown")
+        conf = float(getattr(fast_res, "confidence", 0.0) or 0.0)
+
+        # Overlay states (keyboard/comment_input/sheet) are unambiguous at slightly lower threshold (0.68)
+        overlay_states = {"comment_input", "keyboard", "comments", "sheet", "ad_page", "shop"}
+        eff_threshold = min(threshold, 0.68) if st in overlay_states else threshold
+
+        is_expected = st in exp_set or (
+            ("feed" in exp_set or "search_video" in exp_set) and self.driver.is_feed_state(st)
+        )
+        is_confident_mismatch = (
+            not is_expected
+            and st not in ("unknown", "transition")
+            and conf >= eff_threshold
+        )
+        passed = not is_confident_mismatch
+
+        if getattr(self.detector, "visual_tracker", None) is not None:
+            try:
+                from ..vision.visual_verifier import ActionVerificationResult
+
+                self.detector.visual_tracker.record_action_check(
+                    ActionVerificationResult(
+                        action=action_name,
+                        passed=passed,
+                        score=conf,
+                        latency_ms=float(getattr(fast_res, "latency_ms", 0.0) or 0.0),
+                        details={
+                            "visual_state": st,
+                            "expected": sorted(exp_set),
+                            "device_profile": getattr(
+                                getattr(self.detector, "visual_verifier", None), "device_profile_id", ""
+                            ),
+                        },
+                    )
+                )
+            except Exception:
+                pass
+        return passed, fast_res
 
     def _is_visual_check_enabled(self, flag_key: str) -> bool:
         vv_cfg = self.config.get("visual_verification")
@@ -1389,6 +1476,7 @@ class SessionRunner:
                         time.sleep(random.uniform(1.0, 1.6))
 
                 # Return from creator video player back to creator profile page with verification
+                returned_to_profile = False
                 for ret_attempt in range(1, 4):
                     if ret_attempt % 2 == 1:
                         self.gesture.tap_profile_back()
@@ -1401,10 +1489,25 @@ class SessionRunner:
                     if chk:
                         chk_st, _ = self.detector.detect_screen_state(chk)
                         if chk_st == "profile":
+                            returned_to_profile = True
                             break
+                if not returned_to_profile:
+                    logger.warning("Could not return to creator profile after watching profile videos; aborting Follow tap.")
+                    self._broadcast_status("Left creator profile unexpectedly — skipping Follow.")
+                    if return_to_fyp:
+                        self.recover_to_feed()
+                    return False
 
-        # Re-capture profile screen to locate follow button
+        # Re-capture profile screen and confirm we are truly on 'profile' before tapping Follow
         profile_screen = self._fresh_screen_img() or screen_img
+        if profile_screen is not None:
+            prof_st, _ = self.detector.detect_screen_state(profile_screen)
+            if prof_st != "profile":
+                logger.warning(f"Aborting Follow tap: expected 'profile' but screen is '{prof_st}'.")
+                self._broadcast_status(f"Not on author profile ('{prof_st}') — skipping Follow.")
+                if return_to_fyp and not self.driver.is_feed_state(prof_st):
+                    self.recover_to_feed()
+                return False
 
         # Step 5: Follow creator on profile page
         coords = self.detector.find_follow_button_coords(profile_screen)
@@ -1657,6 +1760,33 @@ class SessionRunner:
         did_follow = False
         did_skip = False
 
+        # Fast pixel-only (~10ms, zero-OCR) pre-watch page confirmation:
+        # Never dwell or tap likes/bookmarks if an overlay (comments/keyboard/sheet/ad_page) is open.
+        if self._is_visual_check_enabled("verify_every_video"):
+            ok_pre, fast_pre = self.verify_page_state_fast(
+                ("feed", "search_video"),
+                action_name="pre_watch_page_check",
+            )
+            if not ok_pre and fast_pre is not None:
+                logger.warning(
+                    f"[VisualVerify] Pre-watch detected unexpected page '{fast_pre.state}' "
+                    f"(conf={fast_pre.confidence:.2f}, {fast_pre.latency_ms:.1f}ms); recovering before watching..."
+                )
+                self._broadcast_status(f"Detected '{fast_pre.state}' instead of video — recovering...")
+                if fast_pre.state in ("comment_input", "keyboard", "comments", "sheet"):
+                    try:
+                        self.wda.dismiss_keyboard()
+                        w, h = self.gesture.screen_width, self.gesture.screen_height
+                        self.wda.tap(w * 0.50, h * 0.16)
+                        time.sleep(0.6)
+                    except Exception:
+                        pass
+                    ok_after, _ = self.verify_page_state_fast(("feed", "search_video"), action_name="post_overlay_dismiss")
+                    if not ok_after:
+                        self.recover_to_feed()
+                else:
+                    self.recover_to_feed()
+
         dwell_start = time.time()
         if is_search and seed_term:
             action_desc = f"Searching '{seed_term}' — Watching {feed_lbl} video"
@@ -1740,6 +1870,20 @@ class SessionRunner:
                                     self.detector.visual_tracker.record_action_check(act_res)
                                 if not act_res.passed:
                                     logger.info(f"[VisualAction] like check inconclusive/failed: {act_res.details}")
+                                ok_after_like, fast_like = self.verify_page_state_fast(
+                                    ("feed", "search_video"),
+                                    action_name="post_like_page_check",
+                                    screen_image=post_like_img,
+                                )
+                                if not ok_after_like and fast_like is not None:
+                                    logger.warning(
+                                        f"[VisualVerify] Like tap landed on '{fast_like.state}' "
+                                        f"(conf={fast_like.confidence:.2f}); dismissing overlay..."
+                                    )
+                                    self.wda.dismiss_keyboard()
+                                    w, h = self.gesture.screen_width, self.gesture.screen_height
+                                    self.wda.tap(w * 0.50, h * 0.16)
+                                    time.sleep(0.5)
                         except Exception as va_err:
                             logger.debug(f"Visual like check error: {va_err}")
 
@@ -1794,15 +1938,32 @@ class SessionRunner:
                             self.gesture.swipe_next_video()
                         time.sleep(0.2)
                     closed = self.close_comments_verified()
-                    # Post-interaction guard: dismiss any lingering sheet safely
+                    # Post-interaction guard for BOTH search and FYP: confirm via fast pixel check
                     if not closed:
                         self.wda.dismiss_keyboard()
                         if callable(getattr(self.gesture, "swipe_down_dismiss_sheet", None)):
                             self.gesture.swipe_down_dismiss_sheet()
                             time.sleep(0.5)
-                    if not is_search:
-                        post_comm_screen = self._fresh_screen_img()
-                        if post_comm_screen:
+                    post_comm_screen = self._fresh_screen_img()
+                    if post_comm_screen is not None:
+                        ok_comm, fast_comm = self.verify_page_state_fast(
+                            ("feed", "search_video"),
+                            action_name="post_comment_close_check",
+                            screen_image=post_comm_screen,
+                        )
+                        if not ok_comm and fast_comm is not None:
+                            logger.warning(
+                                f"[VisualVerify] Lingering '{fast_comm.state}' after comment close "
+                                f"(conf={fast_comm.confidence:.2f}). Recovering..."
+                            )
+                            self.wda.dismiss_keyboard()
+                            w, h = self.gesture.screen_width, self.gesture.screen_height
+                            self.wda.tap(w * 0.50, h * 0.16)
+                            time.sleep(0.6)
+                            ok_comm2, _ = self.verify_page_state_fast(("feed", "search_video"), action_name="post_comment_retry")
+                            if not ok_comm2:
+                                self.recover_to_feed()
+                        elif not is_search and not self._is_visual_check_enabled("verify_every_action"):
                             post_st, _ = self.detector.detect_screen_state(post_comm_screen)
                             if not self.driver.is_feed_state(post_st) and post_st != "unknown":
                                 logger.warning(f"Lingering state '{post_st}' after comment view. Recovering...")

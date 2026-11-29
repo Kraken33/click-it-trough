@@ -96,11 +96,10 @@ class FrameView:
         self.height = max(64, int(round(self.width * aspect)))
 
         resized = image
+        if resized.size != (self.width, self.height):
+            resized = resized.resize((self.width, self.height), Image.Resampling.BILINEAR, reducing_gap=1.0)
         if resized.mode != "RGB":
             resized = resized.convert("RGB")
-        if resized.size != (self.width, self.height):
-            resampling = Image.Resampling.BOX if resized.width > self.width else Image.Resampling.BILINEAR
-            resized = resized.resize((self.width, self.height), resampling)
 
         self.rgb = np.asarray(resized, dtype=np.float32)
         self.gray = self.rgb.mean(axis=2)
@@ -212,6 +211,11 @@ class TemplateProbe:
         self.min_score = float(min_score)
         self.weight = float(weight)
         self.use_edges = bool(use_edges)
+        if self.template_path and os.path.isfile(self.template_path):
+            self._load_template(
+                max(4, int(round(self.expected_norm_size[0] * CANONICAL_WIDTH))),
+                max(4, int(round(self.expected_norm_size[1] * int(round(CANONICAL_WIDTH * (852.0 / 393.0)))))),
+            )
 
     def _load_template(self, target_w: int, target_h: int) -> Optional[np.ndarray]:
         if not self.template_path or not os.path.isfile(self.template_path):
@@ -339,7 +343,7 @@ class LayoutProbe:
         dark_ratio = float(np.mean(bar_gray < 42.0))
         light_ratio = float(np.mean(bar_gray > 215.0))
         is_dark_bar = dark_ratio >= 0.70
-        is_light_bar = light_ratio >= 0.70
+        is_light_bar = light_ratio >= 0.70 and not bool(self.params.get("require_dark", False))
         if not (is_dark_bar or is_light_bar):
             return ProbeResult(
                 self.name,
@@ -597,8 +601,10 @@ class LayoutProbe:
         )
 
     def _eval_top_search_pill(self, frame: FrameView) -> ProbeResult:
-        pill = frame.crop(frame.gray, (0.06, self.region[1], 0.92, self.region[3]))
-        mag = frame.crop(frame.gray, (0.07, self.region[1], 0.16, self.region[3]))
+        x0 = max(0.06, self.region[0])
+        x1 = min(0.92, self.region[2])
+        pill = frame.crop(frame.gray, (x0, self.region[1], x1, self.region[3]))
+        mag = frame.crop(frame.gray, (max(0.04, x0 - 0.03), self.region[1], min(1.0, x0 + 0.09), self.region[3]))
         if pill.size == 0 or mag.size == 0:
             return ProbeResult(self.name, self.kind, self.region, False, 0.0, self.weight)
 
@@ -606,9 +612,12 @@ class LayoutProbe:
         light_pill = float(np.mean((pill >= 220.0) & (pill <= 248.0)))
         is_dark = dark_pill >= 0.50
         is_light = light_pill >= 0.50
-        mag_ink = float(np.mean(mag > 140.0)) if is_dark else float(np.mean(mag < 110.0))
-
-        passed = (is_dark or is_light) and mag_ink >= 0.03
+        if bool(self.params.get("require_mag", True)):
+            mag_ink = float(np.mean(mag > 140.0)) if is_dark else float(np.mean(mag < 110.0))
+            passed = (is_dark or is_light) and mag_ink >= 0.03
+        else:
+            mag_ink = 0.0
+            passed = is_dark or is_light
         score = max(dark_pill, light_pill) if passed else 0.0
         return ProbeResult(
             self.name,
@@ -621,19 +630,52 @@ class LayoutProbe:
         )
 
     def _eval_upper_dimmed_sheet(self, frame: FrameView) -> ProbeResult:
-        upper = frame.crop(frame.gray, (0.05, 0.06, 0.95, 0.26))
-        lower = frame.crop(frame.gray, (0.05, 0.54, 0.95, 0.88))
+        upper_reg = tuple(self.params.get("upper_region", (0.05, 0.06, 0.95, 0.26)))
+        lower_reg = tuple(self.params.get("lower_region", (0.05, 0.54, 0.95, 0.88)))
+        left_reg = tuple(self.params.get("left_margin_region", (0.01, 0.06, 0.20, 0.29)))
+        right_reg = tuple(self.params.get("right_margin_region", (0.80, 0.06, 0.99, 0.29)))
+        sheet_reg = tuple(self.params.get("sheet_body_region", (0.04, 0.38, 0.96, 0.88)))
+
+        upper = frame.crop(frame.gray, upper_reg)
+        lower = frame.crop(frame.gray, lower_reg)
         if upper.size == 0 or lower.size == 0:
             return ProbeResult(self.name, self.kind, self.region, False, 0.0, self.weight)
 
         u_mean = float(upper.mean())
         u_std = float(upper.std())
+        l_mean = float(lower.mean())
         l_dark = float(np.mean((lower >= 16.0) & (lower <= 62.0)))
-        l_light = float(np.mean(lower > 220.0))
+        l_light = float(np.mean(lower > 210.0))
         l_chrome = max(l_dark, l_light)
 
-        passed = u_mean < 65.0 and u_std < 38.0 and l_chrome >= 0.62
-        score = l_chrome if passed else 0.0
+        dimmed_passed = u_mean < 65.0 and u_std < 38.0 and l_chrome >= 0.62 and (l_light >= 0.62 or abs(l_mean - u_mean) >= 10.0)
+
+        # Also detect shrunken letterboxed video above a Comments sheet (TikTok & Instagram iOS):
+        # pure-black left & right pillarbox margins flanking the centered preview video + distinct lower sheet.
+        letterbox_passed = False
+        lb_score = 0.0
+        if not dimmed_passed:
+            left_m = frame.crop(frame.gray, left_reg)
+            if left_m.size > 0:
+                lm_mean = float(left_m.mean())
+                if lm_mean < 24.0 and float(left_m.std()) < 18.0:
+                    right_m = frame.crop(frame.gray, right_reg)
+                    if right_m.size > 0:
+                        rm_mean = float(right_m.mean())
+                        if rm_mean < 24.0 and float(right_m.std()) < 18.0:
+                            sheet_body = frame.crop(frame.gray, sheet_reg)
+                            if sheet_body.size > 0:
+                                margin_mean = 0.5 * (lm_mean + rm_mean)
+                                sb_mean = float(sheet_body.mean())
+                                sb_dark = float(np.mean((sheet_body >= 16.0) & (sheet_body <= 62.0)))
+                                sb_light = float(np.mean(sheet_body > 205.0))
+                                sb_chrome = max(sb_dark, sb_light)
+                                if sb_chrome >= 0.56 and (sb_light >= 0.56 or (sb_mean - margin_mean) >= 12.0):
+                                    letterbox_passed = True
+                                    lb_score = min(1.0, max(0.75, sb_chrome))
+
+        passed = dimmed_passed or letterbox_passed
+        score = max(l_chrome if dimmed_passed else 0.0, lb_score)
         return ProbeResult(
             self.name,
             self.kind,
@@ -641,7 +683,12 @@ class LayoutProbe:
             passed,
             score,
             self.weight,
-            {"upper_mean": round(u_mean, 1), "upper_std": round(u_std, 1), "lower_chrome": round(l_chrome, 3)},
+            {
+                "upper_mean": round(u_mean, 1),
+                "upper_std": round(u_std, 1),
+                "lower_chrome": round(l_chrome, 3),
+                "letterbox": letterbox_passed,
+            },
         )
 
     def _eval_keyboard_grid(self, frame: FrameView) -> ProbeResult:
@@ -662,20 +709,56 @@ class LayoutProbe:
                 in_run = False
         mid_std = float(kb.std())
         pure_white_ratio = float(np.mean(kb >= 245.0))
+        # Dark iOS keyboard has uniform dark-gray key backdrop (20..70) + medium-gray keys (72..145)
+        # and very few saturated/bright pixels; reject dark videos with bright captions or colorful scenes.
+        kb_rgb = frame.crop(frame.rgb, (0.04, max(0.62, self.region[1]), 0.96, min(0.95, self.region[3])))
+        chroma = (
+            float(np.mean(np.max(kb_rgb, axis=2) - np.min(kb_rgb, axis=2)))
+            if kb_rgb.size > 0
+            else 0.0
+        )
+        # Every iOS keyboard has a flat uniform backdrop strip between the globe (left) and mic (right)
+        # at y=0.915..0.960, x=0.22..0.78 (std < 18); full-screen videos & nav bars have std > 35.
+        gap = frame.crop(frame.gray, (0.22, 0.915, 0.78, 0.960))
+        gap_mean = float(gap.mean()) if gap.size > 0 else 0.0
+        gap_std = float(gap.std()) if gap.size > 0 else 99.0
+        dark_gap_ok = gap_std < 18.0 and (18.0 <= gap_mean <= 75.0)
+        light_gap_ok = gap_std < 18.0 and (175.0 <= gap_mean <= 238.0)
+
+        dark_kb = (
+            float(np.mean(kb < 95.0)) >= 0.45
+            and float(np.mean((kb >= 60.0) & (kb <= 135.0))) >= 0.20
+            and pure_white_ratio < 0.12
+            and chroma < 14.0
+            and dark_gap_ok
+        )
+        # Light iOS keyboard has gray backdrop/gutters (170..235) + white keys (>240), unlike solid-white webpages
+        light_gutter_gray = float(np.mean((kb >= 170.0) & (kb <= 235.0)))
+        light_kb = (
+            float(np.mean(kb > 165.0)) >= 0.55
+            and light_gutter_gray >= 0.14
+            and pure_white_ratio < 0.72
+            and chroma < 24.0
+            and light_gap_ok
+        )
         passed = (
             4 <= gutter_runs <= 7
             and mid_std >= 16.0
-            and pure_white_ratio < 0.55
-            and (float(np.mean(kb < 95.0)) >= 0.45 or float(np.mean(kb > 165.0)) >= 0.45)
+            and (dark_kb or light_kb)
         )
         return ProbeResult(
             self.name,
             self.kind,
             self.region,
             passed,
-            min(1.0, gutter_runs / 5.0) if passed else 0.0,
+            min(1.0, gutter_runs / 4.0) if passed else 0.0,
             self.weight,
-            {"gutter_runs": gutter_runs, "std": round(mid_std, 1), "pure_white": round(pure_white_ratio, 3)},
+            {
+                "gutter_runs": gutter_runs,
+                "std": round(mid_std, 1),
+                "pure_white": round(pure_white_ratio, 3),
+                "light_gray": round(light_gutter_gray, 3),
+            },
         )
 
     def _eval_modal_dialog_suspect(self, frame: FrameView) -> ProbeResult:
@@ -876,8 +959,9 @@ class VisualVerifier:
                     veto_penalty += 0.45
 
             final_score = max(0.0, min(1.0, raw_score - veto_penalty))
-            all_scores[sig.state] = final_score
-            sig_results[sig.state] = p_results
+            if sig.state not in all_scores or final_score > all_scores[sig.state]:
+                all_scores[sig.state] = final_score
+                sig_results[sig.state] = p_results
 
         ranked = sorted(all_scores.items(), key=lambda kv: kv[1], reverse=True)
         best_state, best_score = ranked[0] if ranked else ("unknown", 0.0)

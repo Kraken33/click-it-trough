@@ -23,6 +23,9 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 
+# Marketing assets (local content drafts)
+marketing/
+
 # OS
 .DS_Store
 Thumbs.db

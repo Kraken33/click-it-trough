@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
   <defs>
-    <linearGradient id="wf-grad" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+    <linearGradient id="ft-grad" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#f43f5e"/>
       <stop offset="50%" stop-color="#a855f7"/>
       <stop offset="100%" stop-color="#06b6d4"/>
     </linearGradient>
   </defs>
   <rect width="32" height="32" rx="8" fill="#0c0d14"/>
-  <rect x="1" y="1" width="30" height="30" rx="7" stroke="url(#wf-grad)" stroke-width="2"/>
-  <path d="M9.5 11L13 21.5L16 14L19 21.5L22.5 11" stroke="url(#wf-grad)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="1" y="1" width="30" height="30" rx="7" stroke="url(#ft-grad)" stroke-width="2"/>
+  <path d="M8.5 22V10H15.5M8.5 15.5H14M17.5 10H24M20.75 10V22" stroke="url(#ft-grad)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

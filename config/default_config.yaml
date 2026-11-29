@@ -345,7 +345,7 @@ visual_verification:
   - tiktok
   - youtube
   - threads
-  mode: shadow
+  mode: hybrid
   confidence_threshold: 0.75
   verify_every_video: true
   verify_every_action: true

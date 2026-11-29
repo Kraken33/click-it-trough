@@ -41,12 +41,27 @@ class InstagramScreenDetector(ScreenDetector):
         if mode == "ocr_only":
             return
 
+        from ...vision.device_profiles import resolve_device_profile
         from ...vision.visual_verifier import ActionVerifier, VisualShadowTracker
         from .visual_signatures import build_instagram_visual_verifier
 
-        if self.visual_verifier is None:
+        dev_profile = resolve_device_profile(
+            screen_width=cfg.get("screen_width"),
+            screen_height=cfg.get("screen_height"),
+            device_model=cfg.get("device_model"),
+            profile_id=cfg.get("device_profile_id"),
+        )
+        device_id = cfg.get("device_id") or None
+        if (
+            self.visual_verifier is None
+            or getattr(self.visual_verifier, "device_profile_id", None) != dev_profile.profile_id
+        ):
             templates_dir = cfg.get("templates_dir") or None
-            self.visual_verifier = build_instagram_visual_verifier(templates_dir=templates_dir)
+            self.visual_verifier = build_instagram_visual_verifier(
+                templates_dir=templates_dir,
+                device_profile=dev_profile,
+                device_id=device_id,
+            )
         if self.action_verifier is None:
             self.action_verifier = ActionVerifier()
 
@@ -126,6 +141,15 @@ class InstagramScreenDetector(ScreenDetector):
         "generic_modal": [r"not now", r"maybe later", r"dismiss", r"\bskip\b"],
     }
 
+    INLINE_COMMENT_BAR_PATTERN = (
+        r"(?:\badd\s+(?:a\s+)?comment(?!\s+for\b)\b"
+        r"|добавьте\s+комментарий"
+        r"|додайте\s+коментар"
+        r"|\bkommentar\s+hinzufügen\b"
+        r"|\b(?:añade|agrega)\s+un\s+comentario\b"
+        r"|\bajouter\s+un\s+commentaire\b)"
+    )
+
     INSTAGRAM_PATTERNS = [
         r"\breels\b",
         r"\bрилс\b",
@@ -135,6 +159,8 @@ class InstagramScreenDetector(ScreenDetector):
         r"оригінальне аудіо",
         r"\boriginalton\b",
         r"\badd\s+(?:a\s+)?comment\b",
+        r"добавьте\s+комментарий",
+        r"додайте\s+коментар",
         r"\bask meta ai\b",
         r"\bfor you\b",
         r"\bfollowing\b",
@@ -310,7 +336,7 @@ class InstagramScreenDetector(ScreenDetector):
             re.search(p, raw_text) for p in [r"\bnew collection\b", r"\bsaved\b", r"\bview all\b", r"новая подборка"]
         )
         # Ignore the inline 'Not interested | Interested' pills shown at the bottom of a playing Reel
-        if re.search(r"\badd\s+(?:a\s+)?comment\b", raw_text) and not (has_save or has_collection or has_sheet_only):
+        if re.search(self.INLINE_COMMENT_BAR_PATTERN, raw_text) and not (has_save or has_collection or has_sheet_only):
             return False, []
         if not (has_save or has_collection or has_sheet_only):
             return False, []
@@ -342,7 +368,7 @@ class InstagramScreenDetector(ScreenDetector):
     def is_comment_section_open(self, screen_image: Image.Image, text: Optional[str] = None) -> Tuple[bool, List[str]]:
         """Detects whether the Instagram Reels comments sheet is open."""
         raw_text = text.lower() if text is not None else self.ocr.extract_text(screen_image).lower()
-        cleaned = re.sub(r"add\s+(?:a\s+)?comment(?!\s+for\b)\.{0,3}", " ", raw_text)
+        cleaned = re.sub(self.INLINE_COMMENT_BAR_PATTERN + r"\.{0,3}", " ", raw_text)
         matched = [p for p in self.COMMENT_PATTERNS if re.search(p, cleaned)]
         if not matched:
             return False, []
@@ -368,7 +394,7 @@ class InstagramScreenDetector(ScreenDetector):
                         continue
                     if not (0.15 <= cy_f <= 0.94):
                         continue
-                    item_clean = re.sub(r"add\s+(?:a\s+)?comment(?!\s+for\b)\.{0,3}", " ", item_low)
+                    item_clean = re.sub(self.INLINE_COMMENT_BAR_PATTERN + r"\.{0,3}", " ", item_low)
                     for p in self.COMMENT_PATTERNS:
                         if re.search(p, item_clean) and p not in sheet_hits:
                             sheet_hits.append(p)
@@ -560,7 +586,10 @@ class InstagramScreenDetector(ScreenDetector):
         if has_search_in_header and not has_reels_header:
             if any(re.search(p, raw_text) for p in [r"\brecent\b", r"\bsee all\b", r"\bcancel\b", r"\bотмена\b", r"\bвідміна\b"]):
                 return True, ["ig_search_header_and_controls"]
-            has_reel_player_cues = bool(re.search(r"\badd\s+(?:a\s+)?comment\b|\boriginal\s+audio\b", raw_text))
+            has_reel_player_cues = bool(
+                re.search(self.INLINE_COMMENT_BAR_PATTERN, raw_text)
+                or re.search(r"\boriginal\s+audio\b|оригинальное\s+аудио|оригінальне\s+аудіо|\boriginalton\b", raw_text)
+            )
             if re.search(r"\bfor you\b", header_text) and not has_reel_player_cues:
                 return True, ["ig_explore_grid"]
             # Pure Explore grid has search bar in header and lacks Reels sidebar metrics (ignore stray grid thumbnail counts)
@@ -623,12 +652,16 @@ class InstagramScreenDetector(ScreenDetector):
 
         metrics = self.extract_sidebar_metrics(screen_image) if screen_image is not None else {}
         has_reel_overlay = bool(
-            re.search(r"\b(original audio|follow|following|reels|рилс)\b", raw_text)
+            re.search(
+                r"\b(original audio|follow|following|reels|рилс|оригинальное аудио|оригінальне аудіо|originalton|подписаться|подписки|підписатися|підписки|folgen)\b",
+                raw_text,
+            )
         )
         has_post_overlay = bool(
             re.search(r"\b(likes?|liked by|view all\s+\d*\s*comments?|add\s+(?:a\s+)?comment)\b", raw_text)
+            or re.search(self.INLINE_COMMENT_BAR_PATTERN, raw_text)
         )
-        has_comment_bar = bool(re.search(r"\badd\s+(?:a\s+)?comment\b", raw_text))
+        has_comment_bar = bool(re.search(self.INLINE_COMMENT_BAR_PATTERN, raw_text))
         has_explore_header = bool(
             re.search(r"\b(explore|search|posts?|публикации|дописи|beiträge|поиск|пошук|suchen)\b", header_text)
         )
@@ -674,7 +707,7 @@ class InstagramScreenDetector(ScreenDetector):
         # Scrolled Home Feed post preview (horizontal action counts at y=0.84..0.91, no right-edge Reels sidebar, no 'Add comment...')
         if (
             not re.search(r"\b(reels|рилс|search|поиск|пошук|suchen)\b", header_text)
-            and not re.search(r"\badd\s+(?:a\s+)?comment\b", raw_text)
+            and not re.search(self.INLINE_COMMENT_BAR_PATTERN, raw_text)
             and screen_image is not None
         ):
             sidebar = self.extract_sidebar_metrics(screen_image)

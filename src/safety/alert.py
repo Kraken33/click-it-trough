@@ -46,7 +46,7 @@ class SafetySentinel:
             try:
                 apple_script = (
                     'display notification "TikTok triggered a verification challenge. Automation has paused." '
-                    'with title "TikTok Bot Alert" sound name "Sosumi"'
+                    'with title "FeedTune Alert" sound name "Sosumi"'
                 )
                 subprocess.run(["osascript", "-e", apple_script], check=False)
             except Exception as e:
@@ -71,7 +71,7 @@ class SafetySentinel:
             try:
                 apple_script = (
                     f'display notification "{message}" '
-                    'with title "TikTok Bot Alert" sound name "Sosumi"'
+                    'with title "FeedTune Alert" sound name "Sosumi"'
                 )
                 subprocess.run(["osascript", "-e", apple_script], check=False)
             except Exception as e:

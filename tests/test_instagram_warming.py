@@ -1738,6 +1738,142 @@ class TestMultiPlatformDBSchedulerAndWebAPI(unittest.TestCase):
         vres = vis.classify(white_page)
         self.assertNotEqual(vres.state, "keyboard")
 
+    def test_step_1_open_search_localized_search_video_and_comment_overlay_recovery(self):
+        """
+        Regression for fail_20261129_122654_42737f:
+        1. A Russian-locale Explore/Search Reel ('Подписаться' + 'Добавьте комментарий...' + sidebar metrics)
+           must classify as 'search_video' (not 'feed' and not 'comments'), while an actual Russian comments
+           sheet ('Оставьте комментарий...', 'Ответить') still classifies as 'comments'.
+        2. If Step 1 lands on 'comments' or 'comment_input' after attempt 1, attempt 2 must dismiss the
+           keyboard/sheet overlay and back out to Explore instead of repeatedly tapping explore_tab.
+        """
+        from src.platforms.instagram.driver import InstagramDriver
+
+        img = Image.new("RGB", (393, 852), (20, 20, 20))
+
+        # 1a) Russian search_video with bottom 'Добавьте комментарий...' pill -> 'search_video'
+        ru_reel_obs = [
+            ("243", 0.92, 0.50, 0.08, 0.02),
+            ("41", 0.92, 0.58, 0.05, 0.02),
+            ("235", 0.92, 0.72, 0.08, 0.02),
+            ("77", 0.92, 0.81, 0.05, 0.02),
+            ("nova_firewrk...", 0.30, 0.82, 0.30, 0.02),
+            ("Подписаться", 0.67, 0.82, 0.25, 0.02),
+            ("Добавьте комментарий...", 0.38, 0.94, 0.55, 0.02),
+        ]
+
+        class _RuReelOCR:
+            def extract_text(self, _im):
+                return "243 41 235 77 nova_firewrk... Подписаться Добавьте комментарий..."
+
+            def extract_header_text(self, _im):
+                return ""
+
+            def extract_observations(self, _im):
+                return ru_reel_obs
+
+        det_reel = InstagramScreenDetector(_RuReelOCR())
+        with patch.object(det_reel, "_has_reels_bottom_nav", return_value=False):
+            is_comm, _ = det_reel.is_comment_section_open(img)
+            self.assertFalse(is_comm)
+            is_sv, _ = det_reel.is_search_video_open(img)
+            self.assertTrue(is_sv)
+            st, _ = det_reel.detect_screen_state(img)
+            self.assertEqual(st, "search_video")
+
+        # 1b) Actual Russian comments sheet -> 'comments'
+        ru_comm_obs = [
+            ("Для вас", 0.14, 0.36, 0.20, 0.02),
+            ("Ответить", 0.22, 0.45, 0.18, 0.02),
+            ("Оставьте комментарий...", 0.46, 0.93, 0.50, 0.02),
+        ]
+
+        class _RuCommentsOCR:
+            def extract_text(self, _im):
+                return "Для вас Ответить Показать перевод Оставьте комментарий..."
+
+            def extract_header_text(self, _im):
+                return ""
+
+            def extract_observations(self, _im):
+                return ru_comm_obs
+
+        det_comm = InstagramScreenDetector(_RuCommentsOCR())
+        st_comm, _ = det_comm.detect_screen_state(img)
+        self.assertEqual(st_comm, "comments")
+
+        # 2) Step 1 recovers from accidental 'comments' / 'comment_input' overlay on attempt 2
+        driver = InstagramDriver()
+        client = MagicMock()
+        gesture = MagicMock()
+        gesture.screen_width = 393
+        gesture.screen_height = 852
+        dm = MagicMock()
+        dm.get_screen.return_value = img
+
+        stage = {"s": "feed"}
+        taps = []
+
+        def _client_tap(x, y, **kwargs):
+            taps.append((x, y))
+            # Upper backdrop dismiss tap
+            if stage["s"] in ("comments", "comment_input") and y < 220:
+                stage["s"] = "search_video"
+            return True
+
+        def _tap_explore():
+            if stage["s"] == "feed":
+                # Simulates tapping bottom comment pill on misclassified search_video
+                stage["s"] = "comments"
+            return True
+
+        def _tap_back():
+            if stage["s"] == "search_video":
+                stage["s"] = "search"
+            return True
+
+        client.tap.side_effect = _client_tap
+        gesture.tap_explore_tab.side_effect = _tap_explore
+        gesture.tap_profile_back.side_effect = _tap_back
+
+        det_mock = MagicMock()
+        det_mock.is_homescreen_open.return_value = (False, [])
+        det_mock.is_instagram_open.return_value = (True, ["ig_open"])
+        det_mock.is_search_results_open.return_value = (False, [])
+        det_mock._has_reels_bottom_nav.return_value = False
+        det_mock.detect_screen_state.side_effect = lambda _im: (stage["s"], [stage["s"]])
+        det_mock.is_search_page_open.side_effect = lambda _im: (
+            stage["s"] == "search",
+            ["explore"] if stage["s"] == "search" else [],
+        )
+
+        step1_done = {"ok": False}
+
+        def _stop_after_step1():
+            return stage["s"] == "search" and step1_done["ok"]
+
+        def _on_progress(msg):
+            if "verified open" in msg:
+                step1_done["ok"] = True
+
+        with patch("src.platforms.instagram.driver.time.sleep", return_value=None):
+            driver.perform_search_seeding(
+                trainer=None,
+                client=client,
+                gesture=gesture,
+                term="frontend development",
+                videos_to_watch=1,
+                on_progress=_on_progress,
+                stop_checker=_stop_after_step1,
+                device_manager=dm,
+                detector=det_mock,
+            )
+
+        self.assertTrue(step1_done["ok"], "Step 1 should dismiss comments overlay and back out to Explore/Search")
+        client.dismiss_keyboard.assert_called()
+        gesture.tap_profile_back.assert_called_once()
+        self.assertTrue(any(y < 220 for _x, y in taps), f"Expected upper backdrop dismiss tap, got {taps}")
+
 
 if __name__ == "__main__":
     unittest.main()

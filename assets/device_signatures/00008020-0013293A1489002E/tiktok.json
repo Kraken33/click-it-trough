@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-11-29T13:24:11.094372",
+  "platform": "tiktok",
+  "profile_id": "iphone_414x896",
+  "device_id": "00008020-0013293A1489002E",
+  "logical_size": [
+    414,
+    896
+  ],
+  "has_dynamic_island": false,
+  "regions": {
+    "top_header_band": [
+      0.0,
+      0.04,
+      1.0,
+      0.155
+    ],
+    "top_search_pill": [
+      0.1,
+      0.048,
+      0.88,
+      0.102
+    ],
+    "back_chevron": [
+      0.03,
+      0.046,
+      0.12,
+      0.106
+    ],
+    "bottom_nav_band": [
+      0.0,
+      0.905,
+      1.0,
+      0.968
+    ],
+    "comment_pill_band": [
+      0.04,
+      0.915,
+      0.96,
+      0.968
+    ],
+    "right_sidebar_band": [
+      0.875,
+      0.4,
+      0.975,
+      0.86
+    ],
+    "sheet_upper_left_margin": [
+      0.01,
+      0.05,
+      0.22,
+      0.29
+    ],
+    "sheet_upper_right_margin": [
+      0.78,
+      0.05,
+      0.99,
+      0.29
+    ],
+    "sheet_lower_body": [
+      0.04,
+      0.36,
+      0.96,
+      0.88
+    ],
+    "keyboard_band": [
+      0.0,
+      0.63,
+      1.0,
+      0.95
+    ],
+    "white_top_bar": [
+      0.0,
+      0.04,
+      1.0,
+      0.155
+    ],
+    "pink_follow_btn": [
+      0.03,
+      0.21,
+      0.52,
+      0.34
+    ],
+    "pink_send_btn": [
+      0.78,
+      0.54,
+      0.98,
+      0.68
+    ]
+  },
+  "validation": {
+    "total": 9,
+    "correct": 9,
+    "accuracy": 1.0,
+    "confusion": {
+      "feed": {
+        "feed": 3
+      },
+      "sheet": {
+        "sheet": 1
+      },
+      "comment_input": {
+        "comment_input": 1
+      },
+      "ad_page": {
+        "ad_page": 1
+      },
+      "profile": {
+        "profile": 1
+      },
+      "search": {
+        "search": 2
+      }
+    }
+  }
+}

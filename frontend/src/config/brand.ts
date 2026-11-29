@@ -1,8 +1,8 @@
 export const BRAND = {
   /** Primary product name shown in sidebar, page title, and onboarding */
-  name: 'WarmFlow',
+  name: 'FeedTune',
   /** Compact mark label */
-  shortName: 'WF',
+  shortName: 'FT',
   /** Short subtitle shown under brand name or in onboarding */
   tagline: 'Organic iPhone Account Warming',
   /** Version label */

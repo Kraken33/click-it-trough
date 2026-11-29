@@ -1,6 +1,11 @@
 import os
 from typing import Optional
 
+from ...vision.device_profiles import (
+    DeviceVisualProfile,
+    load_calibrated_overrides,
+    resolve_device_profile,
+)
 from ...vision.visual_verifier import (
     LayoutProbe,
     PageSignature,
@@ -13,9 +18,23 @@ DEFAULT_THREADS_TEMPLATES_DIR = os.path.abspath(
 )
 
 
-def build_threads_visual_verifier(templates_dir: Optional[str] = None) -> VisualVerifier:
+def _roi(profile: DeviceVisualProfile, overrides: dict, key: str, fallback):
+    reg = overrides.get("regions", {}).get(key)
+    if isinstance(reg, (list, tuple)) and len(reg) == 4:
+        return tuple(float(v) for v in reg)
+    return profile.region_for("threads", key, fallback)
+
+
+def build_threads_visual_verifier(
+    templates_dir: Optional[str] = None,
+    device_profile: Optional[DeviceVisualProfile] = None,
+    screen_width: Optional[int] = None,
+    screen_height: Optional[int] = None,
+    device_model: Optional[str] = None,
+    device_id: Optional[str] = None,
+) -> VisualVerifier:
     """
-    Constructs the fast small-box VisualVerifier for Meta Threads iOS pages:
+    Constructs the fast small-box VisualVerifier for Meta Threads iOS pages, split by device geometry:
     - feed: Home For You / Following post stream (works with both visible 5-tab bar and auto-hidden bar)
     - search_video: Search results post stream (top '<' + search pill + post cards)
     - search: Search landing / focused input page ('< Search' / search pill without post stream)
@@ -24,6 +43,12 @@ def build_threads_visual_verifier(templates_dir: Optional[str] = None) -> Visual
     - ad_page: Bright white in-app browser / App Store sheet (escalates to OCR)
     """
     tdir = templates_dir or DEFAULT_THREADS_TEMPLATES_DIR
+    profile = device_profile or resolve_device_profile(
+        screen_width=screen_width,
+        screen_height=screen_height,
+        device_model=device_model,
+    )
+    overrides = load_calibrated_overrides("threads", profile.profile_id, device_id=device_id)
 
     def _tmpl(filename: str) -> str:
         return os.path.join(tdir, filename)
@@ -80,13 +105,19 @@ def build_threads_visual_verifier(templates_dir: Optional[str] = None) -> Visual
     search_pill = LayoutProbe(
         name="top_search_pill",
         kind="top_search_pill",
-        region=(0.11, 0.050, 0.80, 0.102),
+        region=_roi(profile, overrides, "top_search_pill", (0.11, 0.050, 0.80, 0.102)),
         weight=1.8,
     )
     dimmed_sheet = LayoutProbe(
         name="upper_dimmed_sheet",
         kind="upper_dimmed_sheet",
         region=(0.0, 0.06, 1.0, 0.86),
+        params={
+            "upper_region": _roi(profile, overrides, "sheet_upper_band", (0.05, 0.06, 0.95, 0.26)),
+            "left_margin_region": _roi(profile, overrides, "sheet_upper_left_margin", (0.01, 0.06, 0.20, 0.29)),
+            "right_margin_region": _roi(profile, overrides, "sheet_upper_right_margin", (0.80, 0.06, 0.99, 0.29)),
+            "sheet_body_region": _roi(profile, overrides, "sheet_lower_body", (0.04, 0.38, 0.96, 0.88)),
+        },
         weight=2.4,
     )
     white_webview = LayoutProbe(
@@ -136,4 +167,6 @@ def build_threads_visual_verifier(templates_dir: Optional[str] = None) -> Visual
             escalate_to_ocr=True,
         ),
     ]
-    return VisualVerifier(signatures=signatures)
+    verifier = VisualVerifier(signatures=signatures)
+    verifier.device_profile_id = profile.profile_id
+    return verifier

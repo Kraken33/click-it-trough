@@ -756,6 +756,39 @@ class InstagramDriver(PlatformDriver):
                                 else:
                                     ex, ey = self.profile.coords.explore_tab
                                     client.tap(w * ex, h * ey)
+                elif attempt >= 2 and last_st in ("comments", "comment_input", "keyboard", "more_sheet", "share", "likes_list"):
+                    notify(f"Instagram overlay ('{last_st}') detected during Explore entry; dismissing...")
+                    if hasattr(client, "dismiss_keyboard"):
+                        client.dismiss_keyboard()
+                    if attempt >= 3 and callable(getattr(gesture, "swipe_down_dismiss_sheet", None)):
+                        gesture.swipe_down_dismiss_sheet()
+                    else:
+                        client.tap(w * 0.50, h * 0.16)
+                    time.sleep(0.75)
+                    if device_manager and detector:
+                        post_dismiss = _fresh_screen(device_manager)
+                        if post_dismiss is not None:
+                            last_captured_screen = post_dismiss
+                            last_st, _ = detector.detect_screen_state(post_dismiss)
+                            if last_st == "search":
+                                search_opened = True
+                                search_page_screen = post_dismiss
+                                break
+                            if last_st == "search_video" or (
+                                last_st == "feed"
+                                and callable(getattr(detector, "_has_reels_bottom_nav", None))
+                                and not detector._has_reels_bottom_nav(post_dismiss)
+                            ):
+                                if attempt >= 3 and callable(getattr(gesture, "swipe_back_edge", None)):
+                                    gesture.swipe_back_edge()
+                                else:
+                                    gesture.tap_profile_back()
+                            elif last_st not in ("comments", "comment_input", "keyboard", "more_sheet", "share", "likes_list"):
+                                if callable(getattr(gesture, "tap_explore_tab", None)):
+                                    gesture.tap_explore_tab()
+                                else:
+                                    ex, ey = self.profile.coords.explore_tab
+                                    client.tap(w * ex, h * ey)
                 elif attempt == 1 and initial_st == "search_video":
                     gesture.tap_profile_back()
                 elif attempt >= 2 and last_st == "search_video":

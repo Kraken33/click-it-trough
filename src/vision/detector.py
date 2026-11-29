@@ -385,11 +385,25 @@ class ScreenDetector:
         if mode == "ocr_only":
             return
 
+        from .device_profiles import resolve_device_profile
         from .visual_verifier import ActionVerifier, VisualShadowTracker
         from ..platforms.tiktok.visual_signatures import build_tiktok_visual_verifier
 
-        if self.visual_verifier is None:
-            self.visual_verifier = build_tiktok_visual_verifier()
+        dev_profile = resolve_device_profile(
+            screen_width=cfg.get("screen_width"),
+            screen_height=cfg.get("screen_height"),
+            device_model=cfg.get("device_model"),
+            profile_id=cfg.get("device_profile_id"),
+        )
+        device_id = cfg.get("device_id") or None
+        if (
+            self.visual_verifier is None
+            or getattr(self.visual_verifier, "device_profile_id", None) != dev_profile.profile_id
+        ):
+            self.visual_verifier = build_tiktok_visual_verifier(
+                device_profile=dev_profile,
+                device_id=device_id,
+            )
         if self.action_verifier is None:
             self.action_verifier = ActionVerifier()
 

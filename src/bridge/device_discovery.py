@@ -66,20 +66,25 @@ def extract_wda_server_url_from_log(log_path: str) -> Optional[str]:
     """Parses the latest `ServerURLHere->http://...<-ServerURLHere` URL from a WDA log file."""
     if not log_path or not os.path.exists(log_path):
         return None
+    marker_start = "ServerURLHere->"
+    marker_end = "<-ServerURLHere"
+    latest_url: Optional[str] = None
     try:
+        # ServerURLHere is emitted near session start and long-running WDA logs can grow to
+        # several MBs, so scan the entire log instead of only the last few KB.
         with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-            tail = f.read()[-16384:]
-        marker_start = "ServerURLHere->"
-        marker_end = "<-ServerURLHere"
-        idx = tail.rfind(marker_start)
-        if idx == -1:
-            return None
-        start = idx + len(marker_start)
-        end = tail.find(marker_end, start)
-        if end == -1:
-            return None
-        url = tail[start:end].strip()
-        return url if url.startswith("http") else None
+            for line in f:
+                if marker_start not in line:
+                    continue
+                idx = line.rfind(marker_start)
+                start = idx + len(marker_start)
+                end = line.find(marker_end, start)
+                if end == -1:
+                    continue
+                url = line[start:end].strip()
+                if url.startswith("http"):
+                    latest_url = url
+        return latest_url
     except Exception:
         return None
 
@@ -382,9 +387,18 @@ class DeviceDiscovery:
         return devices
 
     def find_tunnel_url_for_udid(self, udid: str) -> Optional[str]:
-        """Returns live CoreDevice WDA URL strictly for the requested device UDID."""
+        """Returns a live WDA URL (direct Wi-Fi LAN or CoreDevice tunnel) for the requested UDID."""
         if not udid:
             return None
+
+        logs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../logs"))
+        wda_log = os.path.join(logs_dir, f"wda_{udid.replace('/', '_')}.log")
+        lan_url = extract_wda_server_url_from_log(wda_log)
+        if lan_url:
+            client = WDAClient(base_url=lan_url, timeout=2.0)
+            if client.is_alive():
+                return lan_url
+
         for dev in self._query_remote_browse():
             if dev.get("udid") == udid and dev.get("tunnel_ip"):
                 candidate = f"http://[{dev['tunnel_ip']}]:8100"
@@ -625,7 +639,7 @@ class WDALauncher:
         low_tail = tail_text.lower()
 
         if is_alive:
-            if "ServerURLHere->" in tail_text:
+            if server_url or "ServerURLHere->" in tail_text:
                 status = "running"
                 phase = "running"
             elif action_required:

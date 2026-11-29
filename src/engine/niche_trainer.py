@@ -47,6 +47,94 @@ def _matches_query_in_text(term: str, ocr_text: str) -> bool:
     return False
 
 
+_SEARCH_BAR_CHROME_TOKENS = {
+    "search",
+    "suchen",
+    "поиск",
+    "пошук",
+    "cancel",
+    "abbrechen",
+    "отмена",
+    "відміна",
+    "ask",
+}
+
+
+def _extract_search_bar_text(detector: Any, image: Any) -> Optional[str]:
+    """
+    Extracts OCR text strictly inside TikTok's top search input pill
+    (x in [0.10, 0.78], y in [0.04, 0.125]), excluding surrounding buttons.
+    Returns None if structured OCR observations are unavailable.
+    """
+    ocr = getattr(detector, "ocr", None)
+    if ocr is None or not hasattr(ocr, "extract_observations"):
+        return None
+    try:
+        obs = ocr.extract_observations(image)
+    except Exception:
+        return None
+    if not isinstance(obs, (list, tuple)) or not obs:
+        return None
+
+    bar_items: List[Tuple[float, str]] = []
+    for item in obs:
+        if not isinstance(item, (list, tuple)) or len(item) < 5:
+            continue
+        txt, cx, cy = str(item[0] or "").strip(), float(item[1]), float(item[2])
+        if not txt:
+            continue
+        if 0.10 <= cx <= 0.78 and 0.04 <= cy <= 0.125:
+            if txt.lower() in _SEARCH_BAR_CHROME_TOKENS:
+                continue
+            bar_items.append((cx, txt))
+
+    bar_items.sort(key=lambda pair: pair[0])
+    return " ".join(txt for _, txt in bar_items).strip()
+
+
+def _is_search_bar_polluted(term: str, bar_text: str) -> bool:
+    """
+    Returns True if the search bar contains unexpected foreign text alongside `term`
+    (for example, a pre-filled TikTok trending suggestion like 'Antropic Rekord-IPO'
+    concatenated with the intended seed term).
+    """
+    term_clean = (term or "").lower().strip()
+    bar_clean = (bar_text or "").lower().strip()
+    if not term_clean or not bar_clean:
+        return False
+
+    # Remove direct occurrence of the full query first (catches glued prefixes like "IPOвнж")
+    remainder = bar_clean.replace(term_clean, " ")
+    term_tokens = [
+        t for t in re.findall(r"[^\W_]+", term_clean, flags=re.UNICODE) if len(t) >= 2
+    ]
+    rem_tokens = [
+        t for t in re.findall(r"[^\W_]+", remainder, flags=re.UNICODE) if len(t) >= 2
+    ]
+
+    foreign_tokens: List[str] = []
+    for tok in rem_tokens:
+        if tok in _SEARCH_BAR_CHROME_TOKENS:
+            continue
+        matched = False
+        for t_tok in term_tokens:
+            if tok == t_tok:
+                matched = True
+                break
+            if len(tok) >= 3 and len(t_tok) >= 3:
+                if SequenceMatcher(None, tok, t_tok).ratio() >= 0.72:
+                    matched = True
+                    break
+        if not matched:
+            foreign_tokens.append(tok)
+
+    if any(len(tok) >= 3 for tok in foreign_tokens):
+        return True
+    if sum(len(tok) for tok in foreign_tokens) >= 4:
+        return True
+    return False
+
+
 class NicheTrainer:
     """
     Evaluates video relevance to the target niche and performs search seeding
@@ -359,10 +447,35 @@ class NicheTrainer:
                 return False
 
             # ---------------------------------------------------------
-            # Step 2: Focus & Type Search Query (Up to 3 retries)
+            # Step 2: Focus, Clear & Type Search Query (Up to 3 retries)
             # ---------------------------------------------------------
             query_verified = False
             confirmed_search_screen = None
+
+            def _clear_tiktok_search_input(existing_len: int = 0, aggressive: bool = False) -> None:
+                cleared_via_wda = False
+                if hasattr(client, "clear_active_input"):
+                    try:
+                        cleared_via_wda = bool(client.clear_active_input())
+                    except Exception:
+                        cleared_via_wda = False
+
+                if aggressive:
+                    # Tap TikTok's inline clear (x) icon inside the right side of the search pill,
+                    # then place cursor at the right end and send generous backspaces.
+                    client.tap(w * 0.755, h * 0.078)
+                    time.sleep(0.2)
+                    client.tap(w * 0.68, h * 0.078)
+                    time.sleep(0.15)
+                    client.send_keys("\b" * max(40, existing_len + 10))
+                    time.sleep(0.25)
+                elif not cleared_via_wda:
+                    # Fallback when WDA native /clear is unavailable or failed:
+                    # tap near the right end of the input pill so cursor lands after any pre-filled text.
+                    client.tap(w * 0.68, h * 0.078)
+                    time.sleep(0.15)
+                    client.send_keys("\b" * max(35, existing_len + 10))
+                    time.sleep(0.2)
 
             for attempt in range(1, 4):
                 if should_stop():
@@ -372,24 +485,58 @@ class NicheTrainer:
                 notify(f"Typing query: '{term}' (attempt {attempt}/3)...")
                 if device_manager and detector:
                     screen = search_page_screen if (attempt == 1 and search_page_screen is not None) else _fresh_screen(device_manager)
-                    # Focus inside search input field
+                    # Focus strictly inside the search input pill (never overlapping the right-hand Search submit button)
                     input_coord = detector.find_button_coordinate(
-                        screen, r"search|пошук|поиск", region=(0.12, 0.04, 0.82, 0.14)
+                        screen, r"search|пошук|поиск|suchen", region=(0.14, 0.04, 0.68, 0.13)
                     ) if screen else None
 
-                    if input_coord:
+                    if (
+                        isinstance(input_coord, (tuple, list))
+                        and len(input_coord) >= 2
+                        and isinstance(input_coord[0], (int, float))
+                        and isinstance(input_coord[1], (int, float))
+                        and 0.14 <= input_coord[0] <= 0.68
+                        and 0.04 <= input_coord[1] <= 0.13
+                    ):
                         client.tap(input_coord[0] * w, input_coord[1] * h)
                     else:
                         client.tap(w * 0.40, h * 0.078)
                     time.sleep(0.25)
 
+                    # Always clear any pre-filled trending suggestion or leftover text before typing
+                    pre_bar_text = _extract_search_bar_text(detector, screen) if screen else None
+                    _clear_tiktok_search_input(
+                        existing_len=len(pre_bar_text or ""),
+                        aggressive=False,
+                    )
+
                     client.send_keys(term)
                     time.sleep(0.6)
 
-                    # OCR verification of query text in search header / full screen
+                    # OCR verification of query text in search bar (rejecting foreign pre-filled text)
                     post_screen = _fresh_screen(device_manager)
                     if post_screen:
                         last_captured_screen = post_screen
+                        bar_text = _extract_search_bar_text(detector, post_screen)
+                        if bar_text is not None:
+                            has_term = _matches_query_in_text(term, bar_text)
+                            polluted = _is_search_bar_polluted(term, bar_text)
+                            if has_term and not polluted:
+                                notify(f"Query '{term}' confirmed in search bar via OCR ✅")
+                                query_verified = True
+                                confirmed_search_screen = post_screen
+                                break
+                            elif polluted:
+                                notify(
+                                    f"Search bar polluted ('{bar_text}' vs '{term}'). Clearing and retrying..."
+                                )
+                                _clear_tiktok_search_input(existing_len=len(bar_text), aggressive=True)
+                                continue
+                            else:
+                                notify(f"Query '{term}' not detected in search bar. Clearing and retrying...")
+                                _clear_tiktok_search_input(existing_len=max(len(bar_text), len(term)), aggressive=True)
+                                continue
+
                         header_text = ""
                         if hasattr(detector.ocr, "extract_header_text"):
                             header_raw = detector.ocr.extract_header_text(post_screen)
@@ -433,7 +580,7 @@ class NicheTrainer:
                 if device_manager and detector:
                     screen = confirmed_search_screen if (attempt == 1 and confirmed_search_screen is not None) else _fresh_screen(device_manager)
                     search_btn_coord = detector.find_button_coordinate(
-                        screen, r"search|пошук|поиск", region=(0.78, 0.04, 0.98, 0.14)
+                        screen, r"search|пошук|поиск|suchen", region=(0.78, 0.04, 0.98, 0.14)
                     ) if screen else None
 
                     if search_btn_coord:
@@ -572,7 +719,7 @@ class NicheTrainer:
                         notify(f"Search block budget reached after {i} video(s) for '{term}'. Returning to feed...")
                         break
 
-                    # Fast ~15ms visual guard: catch accidental drop-back to 2-column search list or white ad page
+                    # Fast ~15ms pixel-only visual guard: catch comments/keyboard/sheet/search-list/ad-page overlays
                     if (
                         device_manager
                         and detector
@@ -583,7 +730,35 @@ class NicheTrainer:
                         if cur_screen is not None:
                             last_captured_screen = cur_screen
                             fast_res = detector.detect_screen_state_fast(cur_screen)
-                            if fast_res is not None and fast_res.state in ("search", "ad_page"):
+                            if fast_res is not None and fast_res.state in (
+                                "comment_input",
+                                "keyboard",
+                                "comments",
+                                "sheet",
+                            ) and fast_res.confidence >= 0.68:
+                                notify(
+                                    f"Detected '{fast_res.state}' overlay during TikTok search stream "
+                                    f"(visual conf={fast_res.confidence:.2f}) — dismissing..."
+                                )
+                                if hasattr(client, "dismiss_keyboard"):
+                                    client.dismiss_keyboard()
+                                client.tap(w * 0.50, h * 0.16)
+                                time.sleep(0.7)
+                                post_dismiss = _fresh_screen(device_manager)
+                                if post_dismiss is not None:
+                                    post_fast = detector.detect_screen_state_fast(post_dismiss)
+                                    if (
+                                        post_fast is not None
+                                        and post_fast.state in ("comment_input", "keyboard", "comments", "sheet")
+                                        and post_fast.confidence >= 0.68
+                                    ):
+                                        if callable(getattr(gesture, "swipe_down_dismiss_sheet", None)):
+                                            gesture.swipe_down_dismiss_sheet()
+                                            time.sleep(0.6)
+                                        elif recover_to_feed_fn:
+                                            recover_to_feed_fn()
+                                            break
+                            elif fast_res is not None and fast_res.state in ("search", "ad_page"):
                                 ocr_st, _ = detector.detect_screen_state(cur_screen)
                                 if ocr_st == "search":
                                     notify("Detected TikTok 2-column search results list instead of full-screen video — tapping tile to open video...")

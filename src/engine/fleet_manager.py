@@ -574,6 +574,54 @@ class FleetManager:
             })
         return enriched
 
+    def _refresh_worker_wda_if_unreachable(
+        self, worker: DeviceWorker, dev: Optional[Dict[str, Any]]
+    ) -> str:
+        """
+        If the worker's current WDA endpoint is unreachable (e.g. a stale CoreDevice
+        IPv6 tunnel), probe for a live Wi-Fi LAN or tunnel endpoint for this UDID and
+        sync the worker, runner, and SQLite record.
+        """
+        dm = getattr(worker, "device_manager", None)
+        current_url = (dev or {}).get("wda_url") or getattr(dm, "wda_url", "") or "http://localhost:8100"
+        if not dm or not hasattr(dm, "discover_tunnel_url"):
+            return current_url
+
+        try:
+            client = getattr(dm, "client", None)
+            if client is not None and client.is_alive():
+                return dm.wda_url or current_url
+
+            recovered_url = dm.discover_tunnel_url(force=True)
+            if recovered_url and recovered_url != dm.wda_url:
+                from ..bridge.wda_client import WDAClient
+
+                logger.info(f"[{worker.device_id}] Recovered live WDA endpoint: {dm.wda_url} -> {recovered_url}")
+                dm.wda_url = recovered_url
+                dm.client = WDAClient(base_url=recovered_url)
+                worker.runner.wda = dm.client
+                worker.runner.gesture.client = dm.client
+                worker.wda_alive_cached = True
+                worker.wda_alive_ts = time.time()
+                if dev:
+                    self.db.upsert_device(
+                        device_id=worker.device_id,
+                        name=dev.get("name") or worker.device_id,
+                        model=dev.get("model", ""),
+                        wda_url=recovered_url,
+                        local_port=int(dev.get("local_port", 8100)),
+                        tunnel_ip=dev.get("tunnel_ip", ""),
+                        bundle_id=dev.get("bundle_id", "com.zhiliaoapp.musically"),
+                        screen_width=int(dev.get("screen_width", 393)),
+                        screen_height=int(dev.get("screen_height", 852)),
+                        enabled=bool(dev.get("enabled", True)),
+                    )
+                return recovered_url
+        except Exception as e:
+            logger.debug(f"[{worker.device_id}] WDA fallback probe error: {e}")
+
+        return current_url
+
     def switch_account(self, device_id: str, account_id: str) -> Tuple[bool, str]:
         worker = self.get_worker(device_id)
         acct = self.db.get_account(account_id)
@@ -593,8 +641,9 @@ class FleetManager:
             eff_cfg = self.get_effective_config(account_id, device_id=device_id)
             dev = self.db.get_device(device_id)
             if dev:
+                active_wda_url = self._refresh_worker_wda_if_unreachable(worker, dev)
                 eff_cfg.setdefault("device", {})
-                eff_cfg["device"]["wda_url"] = dev.get("wda_url") or eff_cfg["device"].get("wda_url", "http://localhost:8100")
+                eff_cfg["device"]["wda_url"] = active_wda_url or eff_cfg["device"].get("wda_url", "http://localhost:8100")
 
             if prev_platform != target_platform:
                 try:
@@ -673,9 +722,10 @@ class FleetManager:
         try:
             target_platform = normalize_platform(acct.get("platform") if acct else None)
             prev_platform = getattr(worker.runner, "platform", "tiktok")
+            active_wda_url = self._refresh_worker_wda_if_unreachable(worker, dev)
             eff_cfg = self.get_effective_config(account_id, device_id=device_id) if acct else copy.deepcopy(self.base_config)
             eff_cfg.setdefault("device", {})
-            eff_cfg["device"]["wda_url"] = dev.get("wda_url") or eff_cfg["device"].get("wda_url", "http://localhost:8100")
+            eff_cfg["device"]["wda_url"] = active_wda_url or eff_cfg["device"].get("wda_url", "http://localhost:8100")
             eff_cfg["device"]["platform"] = target_platform
             if target_platform == "tiktok" and dev.get("bundle_id") and not eff_cfg["device"].get("bundle_id"):
                 eff_cfg["device"]["bundle_id"] = dev["bundle_id"]

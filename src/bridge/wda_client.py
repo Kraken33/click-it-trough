@@ -327,6 +327,40 @@ class WDAClient:
                 )
             return resp.status_code == 200
 
+    def clear_active_input(self) -> bool:
+        """Clears the currently focused iOS text input via WDA /element/active + /clear."""
+        with self._lock:
+            try:
+                session_id = self.ensure_session()
+                req_timeout = min(self.timeout, 4.0)
+                resp = self.http.get(
+                    self._url(f"/session/{session_id}/element/active"),
+                    timeout=req_timeout,
+                )
+                if resp.status_code != 200 or "invalid session id" in resp.text:
+                    session_id = self.ensure_session(force_new=True)
+                    resp = self.http.get(
+                        self._url(f"/session/{session_id}/element/active"),
+                        timeout=req_timeout,
+                    )
+                if resp.status_code != 200:
+                    return False
+                val = resp.json().get("value")
+                if not isinstance(val, dict):
+                    return False
+                elem_id = val.get("ELEMENT") or val.get("element-6066-11e4-a52e-4f735466cecf")
+                if not elem_id:
+                    return False
+                clear_resp = self.http.post(
+                    self._url(f"/session/{session_id}/element/{elem_id}/clear"),
+                    json={},
+                    timeout=req_timeout,
+                )
+                return clear_resp.status_code == 200
+            except Exception as e:
+                logger.debug(f"Error clearing active input via WDA: {e}")
+                return False
+
     def dismiss_keyboard(self) -> bool:
         """Dismisses the on-screen keyboard via native WDA /wda/keyboard/dismiss endpoint."""
         with self._lock:
