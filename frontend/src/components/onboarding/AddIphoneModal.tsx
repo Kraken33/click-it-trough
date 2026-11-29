@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type { DeviceRecord, Platform } from '../../types';
+import { formatDeviceDisplayName, getDeviceModelTag } from '../../utils/device';
 import { Accordion } from '../ui/Accordion';
 
 interface WdaActionRequired {
@@ -276,6 +277,7 @@ export function AddIphoneModal({
                   <div className="space-y-2">
                     {realDevices.map((dev) => {
                       const selected = targetDevice?.device_id === dev.device_id;
+                      const modelTag = getDeviceModelTag(dev.model);
                       return (
                         <button
                           key={dev.device_id}
@@ -290,8 +292,13 @@ export function AddIphoneModal({
                           <div className="min-w-0">
                             <div className="text-xs font-semibold text-white flex items-center gap-2">
                               <span className="truncate">{dev.name}</span>
-                              {dev.model && (
-                                <span className="text-[10px] font-mono text-slate-400">{dev.model}</span>
+                              {modelTag && (
+                                <span
+                                  title={dev.model}
+                                  className="px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300 border border-white/10 text-[10px] font-mono font-semibold flex-shrink-0"
+                                >
+                                  {modelTag}
+                                </span>
                               )}
                             </div>
                             <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
@@ -322,7 +329,15 @@ export function AddIphoneModal({
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-white flex items-center gap-2">
                     <Smartphone className="w-4 h-4 text-indigo-400" />
-                    {targetDevice.name}
+                    <span className="truncate">{targetDevice.name}</span>
+                    {getDeviceModelTag(targetDevice.model) && (
+                      <span
+                        title={targetDevice.model}
+                        className="px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300 border border-white/10 text-[10px] font-mono font-semibold flex-shrink-0"
+                      >
+                        {getDeviceModelTag(targetDevice.model)}
+                      </span>
+                    )}
                   </div>
                   <div className="text-[11px] text-slate-400 mt-0.5">
                     {phase === 'building'
@@ -456,7 +471,7 @@ export function AddIphoneModal({
               <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 space-y-2 text-xs">
                 <div className="font-semibold text-emerald-300 flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4" />
-                  {targetDevice.name} is connected and ready!
+                  {formatDeviceDisplayName(targetDevice)} is connected and ready!
                 </div>
                 <p className="text-slate-300 leading-relaxed">
                   Phone Bridge is live{setupStatus?.wda_url ? ` at ${setupStatus.wda_url}` : ''}.{' '}

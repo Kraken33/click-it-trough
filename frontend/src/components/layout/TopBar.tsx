@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { AccountProfile, DeviceRecord, SessionStats, WarmingStageInfo } from '../../types';
 import { getPlatformMeta } from '../../utils/platform';
+import { getDeviceModelTag } from '../../utils/device';
 import { PopoverMenu, type PopoverMenuItem } from '../ui/PopoverMenu';
 
 interface TopBarProps {
@@ -69,6 +70,7 @@ export function TopBar({
   onCloseApp,
 }: TopBarProps) {
   const meta = getPlatformMeta(account?.platform);
+  const modelTag = getDeviceModelTag(device?.model);
   const isRunning = stats.state === 'RUNNING';
   const isPaused = stats.state === 'PAUSED';
   const isActive = isRunning || isPaused || isSearching;
@@ -135,6 +137,14 @@ export function TopBar({
         <span className="text-sm font-semibold text-white truncate font-mono">
           {account ? `@${account.handle}` : device?.name || 'iPhone'}
         </span>
+        {modelTag && (
+          <span
+            title={device ? `${device.name} (${device.model})` : modelTag}
+            className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300 border border-white/10 text-[10px] font-mono font-semibold flex-shrink-0"
+          >
+            {modelTag}
+          </span>
+        )}
         {warmingStage && (
           <span className="hidden md:inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-white/[0.05] text-slate-300 border border-white/10">
             {warmingStage.label}

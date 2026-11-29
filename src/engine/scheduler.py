@@ -18,7 +18,7 @@ class DailyRoutineScheduler:
     def __init__(self, runner: SessionRunner, config: Dict[str, Any]):
         self.runner = runner
         self.config = config.get("scheduler", {})
-        self.enabled = self.config.get("enabled", True)
+        self.enabled = self.config.get("enabled", False)
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._daily_schedule: List[Dict[str, Any]] = []
@@ -61,7 +61,7 @@ class DailyRoutineScheduler:
                 "window": win_name,
                 "start_time": scheduled_start,
                 "duration_minutes": duration_minutes,
-                "executed": False,
+                "executed": scheduled_start <= now,
             })
 
         self._last_schedule_date = today_str
@@ -132,7 +132,7 @@ class DeviceScheduler:
         accounts = [a for a in self.db.get_accounts(self.device_id) if a.get("enabled", True)]
         for acct in accounts:
             eff_cfg = self.fleet_manager.get_effective_config(acct["account_id"])
-            if eff_cfg.get("scheduler", {}).get("enabled", True):
+            if eff_cfg.get("scheduler", {}).get("enabled", False):
                 return True
         return False
 
@@ -165,7 +165,7 @@ class DeviceScheduler:
             for acct in accounts:
                 eff_cfg = self.fleet_manager.get_effective_config(acct["account_id"])
                 sched_cfg = eff_cfg.get("scheduler", {})
-                if not sched_cfg.get("enabled", True):
+                if not sched_cfg.get("enabled", False):
                     continue
 
                 windows = sched_cfg.get("windows", {})
@@ -217,6 +217,9 @@ class DeviceScheduler:
                     )
                     continue
 
+                # Mark slots whose scheduled start is already in the past as executed so
+                # server restarts or config edits never retroactively fire sessions.
+                slot["executed"] = slot["start_time"] <= now
                 prev_end = slot["start_time"] + timedelta(minutes=slot["duration_minutes"])
                 spaced.append(slot)
 

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { DeviceRecord } from '../types';
 import { getPlatformMeta } from '../utils/platform';
+import { getDeviceModelTag } from '../utils/device';
 
 interface FleetOverviewProps {
   devices: DeviceRecord[];
@@ -77,6 +78,7 @@ export function FleetOverview({
               ? Math.round((stats.niche_matched_count / stats.videos_watched) * 100)
               : 0;
           const isLaunching = Boolean(wdaLaunching[dev.device_id]) || dev.wda_launch?.status === 'starting';
+          const modelTag = getDeviceModelTag(dev.model);
 
           return (
             <div
@@ -89,9 +91,12 @@ export function FleetOverview({
                   <div className="flex items-center gap-2">
                     <Smartphone className="w-4 h-4 text-pink-400 flex-shrink-0" />
                     <h3 className="text-sm font-bold text-white truncate">{dev.name}</h3>
-                    {dev.model && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-400 font-mono">
-                        {dev.model}
+                    {modelTag && (
+                      <span
+                        title={dev.model}
+                        className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300 border border-white/10 font-mono font-semibold flex-shrink-0"
+                      >
+                        {modelTag}
                       </span>
                     )}
                   </div>

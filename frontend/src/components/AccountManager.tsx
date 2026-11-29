@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { AccountProfile, DeviceRecord, Platform, SeedProfile } from '../types';
 import { ALL_PLATFORMS, getPlatformMeta, normalizePlatform } from '../utils/platform';
+import { getDeviceModelTag } from '../utils/device';
 import { useConfirm } from './ui/ConfirmDialog';
 
 interface AccountManagerProps {
@@ -88,6 +89,8 @@ export function AccountManager({
     }
   };
 
+  const modelTag = getDeviceModelTag(device.model);
+
   return (
     <div className="bg-[#10121b] border border-white/8 rounded-2xl p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -96,6 +99,14 @@ export function AccountManager({
           <span className="text-xs font-bold text-white">
             Accounts on {device.name}
           </span>
+          {modelTag && (
+            <span
+              title={device.model}
+              className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300 border border-white/10 font-mono font-semibold"
+            >
+              {modelTag}
+            </span>
+          )}
           <span className="text-[11px] px-2 py-0.5 rounded-full bg-gray-800 text-gray-300">
             {device.accounts.length} profile(s)
           </span>

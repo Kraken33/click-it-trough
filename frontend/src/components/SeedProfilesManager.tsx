@@ -15,6 +15,7 @@ import {
 import type { DeviceRecord, SeedProfile } from '../types';
 import { parseBulkInput } from '../utils/bulkInput';
 import { getPlatformMeta } from '../utils/platform';
+import { formatDeviceDisplayName } from '../utils/device';
 import { STARTER_NICHE_PACKS, type StarterNichePack } from '../config/starterPacks';
 import { useConfirm } from './ui/ConfirmDialog';
 
@@ -119,7 +120,7 @@ export function SeedProfilesManager({
     }> = [];
     for (const dev of devices) {
       for (const acct of dev.accounts || []) {
-        rows.push({ deviceId: dev.device_id, deviceName: dev.name, account: acct });
+        rows.push({ deviceId: dev.device_id, deviceName: formatDeviceDisplayName(dev), account: acct });
       }
     }
     return rows;

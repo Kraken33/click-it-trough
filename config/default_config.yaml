@@ -213,21 +213,12 @@ follow:
   profile_video_dwell_min_sec: 5
   profile_video_dwell_max_sec: 10
 scheduler:
-  enabled: true
-  sessions_per_day: 3
+  enabled: false
+  sessions_per_day: 0
   session_duration_min: 12
   session_duration_max: 24
   start_jitter_minutes: 20
-  windows:
-    morning:
-    - 08:30
-    - '10:15'
-    afternoon:
-    - '12:45'
-    - '14:30'
-    evening:
-    - '19:30'
-    - '22:15'
+  windows: {}
 platforms:
   tiktok:
     bundle_id: com.zhiliaoapp.musically

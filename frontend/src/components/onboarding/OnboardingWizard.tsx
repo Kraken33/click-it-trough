@@ -13,6 +13,7 @@ import {
 import { BRAND } from '../../config/brand';
 import { STARTER_NICHE_PACKS, type StarterNichePack } from '../../config/starterPacks';
 import type { DeviceRecord } from '../../types';
+import { formatDeviceDisplayName } from '../../utils/device';
 
 interface OnboardingWizardProps {
   open: boolean;
@@ -256,7 +257,7 @@ export function OnboardingWizard({
                   {hasRealDevice || bridgeReady ? (
                     <span className="text-emerald-300 font-semibold inline-flex items-center gap-2">
                       <CheckCircle2 className="w-4 h-4" />
-                      Detected: {realDevice?.name || 'iPhone'} ({realDevice?.connection_type === 'wifi' ? 'Wi-Fi' : 'USB'})
+                      Detected: {realDevice ? formatDeviceDisplayName(realDevice) : 'iPhone'} ({realDevice?.connection_type === 'wifi' ? 'Wi-Fi' : 'USB'})
                     </span>
                   ) : (
                     <span className="text-slate-400">No iPhone detected yet.</span>
@@ -304,7 +305,7 @@ export function OnboardingWizard({
                   ) : (
                     <span className="text-slate-300">
                       {realDevice && realDevice.device_id !== 'default'
-                        ? `Ready to start bridge on ${realDevice.name}`
+                        ? `Ready to start bridge on ${formatDeviceDisplayName(realDevice)}`
                         : 'Connect an iPhone in Step 1 first.'}
                     </span>
                   )}

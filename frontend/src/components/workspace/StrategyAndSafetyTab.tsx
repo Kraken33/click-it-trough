@@ -332,7 +332,7 @@ export function StrategyAndSafetyTab({
             <input
               type="checkbox"
               aria-label="Enable Daily Schedule"
-              checked={config.scheduler?.enabled ?? true}
+              checked={config.scheduler?.enabled ?? false}
               onChange={(e) =>
                 onChangeConfig({
                   ...config,

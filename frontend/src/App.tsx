@@ -22,6 +22,7 @@ import { BRAND } from './config/brand';
 import type { StarterNichePack } from './config/starterPacks';
 import { parseBulkInput } from './utils/bulkInput';
 import { getPlatformMeta, normalizePlatform } from './utils/platform';
+import { formatDeviceDisplayName } from './utils/device';
 import { ConfirmProvider, useConfirm } from './components/ui/ConfirmDialog';
 import { ToastProvider, useToast } from './components/ui/ToastProvider';
 import { Sidebar, type WorkspaceSection } from './components/layout/Sidebar';
@@ -306,7 +307,7 @@ function DashboardShell() {
       toast({
         tone: 'success',
         title: 'Connected over Wi-Fi',
-        description: data.device?.name || address,
+        description: data.device ? formatDeviceDisplayName(data.device) : address,
       });
       return { ok: true };
     } catch (e: any) {
@@ -1289,7 +1290,7 @@ function DashboardShell() {
             <div className="flex items-center gap-2 text-amber-200">
               <Sparkles className="w-4 h-4 text-amber-400 flex-shrink-0" />
               <span>
-                <strong>{unconfiguredDevices[0].name} needs setup.</strong> Install &amp; start Phone Bridge automatically in 1 click.
+                <strong>{formatDeviceDisplayName(unconfiguredDevices[0])} needs setup.</strong> Install &amp; start Phone Bridge automatically in 1 click.
               </span>
             </div>
             <button

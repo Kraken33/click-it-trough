@@ -210,6 +210,55 @@ class TestFleetAndScheduler(unittest.TestCase):
         self.assertEqual(worker.runner.wda.base_url, "http://192.168.2.229:8100")
         self.assertEqual(self.db.get_device("UDID-WIFI-RECOVER")["wda_url"], "http://192.168.2.229:8100")
 
+    def test_scheduler_does_not_retroactively_trigger_past_slots_on_startup(self):
+        from datetime import datetime, timedelta
+
+        self.db.upsert_device("UDID-SCHED", "Sched Phone", wda_url="http://127.0.0.1:8100", local_port=8100)
+        self.db.create_account("UDID-SCHED", handle="sched_acct")
+
+        now = datetime.now()
+        # A window that started 10 minutes ago (within the old 45m catch-up window)
+        past_start = (now - timedelta(minutes=10)).strftime("%H:%M")
+        past_end = (now + timedelta(minutes=50)).strftime("%H:%M")
+        # A window clearly in the future
+        future_start = (now + timedelta(hours=2)).strftime("%H:%M")
+        future_end = (now + timedelta(hours=3)).strftime("%H:%M")
+
+        cfg = deep_merge(
+            self.base_config,
+            {
+                "scheduler": {
+                    "enabled": True,
+                    "session_duration_min": 15,
+                    "session_duration_max": 15,
+                    "start_jitter_minutes": 0,
+                    "windows": {
+                        "recent_past": [past_start, past_end],
+                        "upcoming_future": [future_start, future_end],
+                    },
+                }
+            },
+        )
+        fm = FleetManager(cfg, "config/default_config.yaml", self.db)
+        fm.start_account_session = MagicMock(return_value=(True, "started"))
+
+        sched = DeviceScheduler("UDID-SCHED", fm, self.db)
+        slots = {s["window"]: s for s in sched.get_upcoming_sessions()}
+
+        # Past slot must be marked executed immediately so startup doesn't fire it
+        if "recent_past" in slots:
+            self.assertTrue(slots["recent_past"]["executed"])
+        if "upcoming_future" in slots:
+            # Handle midnight wrap: only assert future if same calendar day
+            if (now + timedelta(hours=2)).date() == now.date():
+                self.assertFalse(slots["upcoming_future"]["executed"])
+
+        # Running the scheduler loop briefly must not auto-start any session
+        sched.start()
+        time.sleep(0.15)
+        sched.stop()
+        fm.start_account_session.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

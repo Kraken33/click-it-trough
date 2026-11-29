@@ -1169,7 +1169,7 @@ def create_app(
                 fleet_manager.base_config["scheduler"]["windows"] = dict(payload["scheduler"]["windows"])
         runner.update_config(app.state.config)
         scheduler.config = app.state.config.get("scheduler", {})
-        scheduler.enabled = scheduler.config.get("enabled", True)
+        scheduler.enabled = scheduler.config.get("enabled", False)
 
         for w in fleet_manager.workers.values():
             eff = fleet_manager.get_effective_config(w.runner.account_id or None)
@@ -1568,7 +1568,7 @@ def create_app(
         niche_cfg["target_keywords"] = existing_keywords
         runner.update_config(app.state.config)
         scheduler.config = app.state.config.get("scheduler", {})
-        scheduler.enabled = scheduler.config.get("enabled", True)
+        scheduler.enabled = scheduler.config.get("enabled", False)
 
         try:
             _persist_yaml_config(app.state.config_path, app.state.config)

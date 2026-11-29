@@ -16,6 +16,7 @@ import {
 import { BRAND } from '../../config/brand';
 import type { DeviceRecord } from '../../types';
 import { getPlatformMeta } from '../../utils/platform';
+import { getDeviceModelTag } from '../../utils/device';
 
 export type WorkspaceSection =
   | 'live'
@@ -221,6 +222,7 @@ export function Sidebar({
             {devices.map((dev) => {
               const isSelectedDev = dev.device_id === selectedDeviceId;
               const isRunning = dev.session?.state === 'RUNNING' || Boolean(dev.batch?.active);
+              const modelTag = getDeviceModelTag(dev.model);
               return (
                 <div
                   key={dev.device_id}
@@ -250,8 +252,18 @@ export function Sidebar({
                     ) : (
                       <Smartphone className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
                     )}
-                    <span className="text-xs font-semibold text-slate-200 truncate flex-1">
-                      {dev.name}
+                    <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                      <span className="text-xs font-semibold text-slate-200 truncate">
+                        {dev.name}
+                      </span>
+                      {modelTag && (
+                        <span
+                          title={dev.model}
+                          className="px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300 border border-white/10 text-[9px] font-mono font-semibold flex-shrink-0"
+                        >
+                          {modelTag}
+                        </span>
+                      )}
                     </span>
                     {isRunning ? (
                       <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-semibold">

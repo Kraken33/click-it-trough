@@ -10,6 +10,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { DeviceRecord } from '../../types';
+import { getDeviceModelTag } from '../../utils/device';
 
 export interface DoctorCheck {
   id: string;
@@ -166,6 +167,7 @@ export function ConnectionDoctorModal({
               </div>
               {realDevices.map((dev) => {
                 const launching = Boolean(wdaLaunching[dev.device_id]) || dev.wda_launch?.status === 'starting';
+                const modelTag = getDeviceModelTag(dev.model);
                 return (
                   <div
                     key={dev.device_id}
@@ -174,6 +176,14 @@ export function ConnectionDoctorModal({
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-white truncate flex items-center gap-1.5">
                         <span className="truncate">{dev.name}</span>
+                        {modelTag && (
+                          <span
+                            title={dev.model}
+                            className="px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300 border border-white/10 text-[10px] font-mono font-semibold flex-shrink-0"
+                          >
+                            {modelTag}
+                          </span>
+                        )}
                         <span
                           className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase ${
                             dev.connection_type === 'wifi'
